@@ -704,9 +704,9 @@ func TestAgyLogin_NewProfileAndExistingProfile(t *testing.T) {
 	binDir := t.TempDir()
 	mockAgy := filepath.Join(binDir, "agy")
 	mockScript := `#!/bin/sh
-# Verify SSH variables are stripped so agy auto-opens the browser
-if [ -n "$SSH_CONNECTION" ] || [ -n "$SSH_CLIENT" ] || [ -n "$SSH_TTY" ] || [ -n "$GEMINI_CLI_HOME" ]; then
-    echo "ERROR: SSH variable present" >&2
+# Verify SSH_CONNECTION is set for keychain isolation while SSH_CLIENT/SSH_TTY/GEMINI_CLI_HOME stay stripped.
+if [ -z "$SSH_CONNECTION" ] || [ -n "$SSH_CLIENT" ] || [ -n "$SSH_TTY" ] || [ -n "$GEMINI_CLI_HOME" ]; then
+    echo "ERROR: unexpected SSH/GEMINI env state" >&2
     exit 1
 fi
 if [ -z "$HOME" ] || [ -z "$AIM_AGENT" ] || [ -z "$AIM_PROFILE" ]; then
@@ -724,14 +724,12 @@ exit 0
 	}
 	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
 
-	// Simulate host having SSH environment variables
+	// Simulate host having SSH environment variables and default production OAuth config (empty secret).
 	t.Setenv("SSH_CONNECTION", "192.168.1.100 54321 192.168.1.50 22")
 	t.Setenv("SSH_CLIENT", "192.168.1.100 54321 22")
 	t.Setenv("SSH_TTY", "/dev/ttys002")
 	t.Setenv("AIM_AGY_CLIENT_ID", "")
-	origClientID := DefaultClientID
-	DefaultClientID = ""
-	defer func() { DefaultClientID = origClientID }()
+	t.Setenv("AIM_AGY_CLIENT_SECRET", "")
 
 	adapter := NewAdapter()
 
@@ -754,6 +752,81 @@ exit 0
 	}
 	if !adapter.HasCredentials(existingProfDir) {
 		t.Errorf("expected HasCredentials to be true after login for existing profile")
+	}
+}
+
+func TestAgyLogin_NativeReloginBackupAndInterrupt(t *testing.T) {
+	binDir := t.TempDir()
+	mockAgy := filepath.Join(binDir, "agy")
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	t.Setenv("AIM_AGY_CLIENT_ID", "")
+	t.Setenv("AIM_AGY_CLIENT_SECRET", "")
+
+	adapter := NewAdapter()
+	profDir := t.TempDir()
+	tokPath := adapter.TokenPath(profDir)
+	_ = os.MkdirAll(filepath.Dir(tokPath), 0o700)
+	origTok := `{"token":{"access_token":"orig_tok"}}`
+	if err := os.WriteFile(tokPath, []byte(origTok), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	readTok := func() string {
+		t.Helper()
+		root, err := os.OpenRoot(filepath.Dir(tokPath))
+		if err != nil {
+			t.Fatalf("open root %s: %v", filepath.Dir(tokPath), err)
+		}
+		defer func() { _ = root.Close() }()
+		b, err := root.ReadFile(filepath.Base(tokPath))
+		if err != nil {
+			t.Fatalf("read %s: %v", tokPath, err)
+		}
+		return string(b)
+	}
+
+	writeMockExec := func(script string) {
+		t.Helper()
+		if err := os.WriteFile(mockAgy, []byte(script), 0o700); err != nil { //nolint:gosec // test mock executable requires execute permission
+			t.Fatal(err)
+		}
+	}
+
+	// Canceled/failed re-login restores previous token.
+	cancelScript := "#!/bin/sh\nif [ -f \"$HOME/.gemini/antigravity-cli/antigravity-oauth-token\" ]; then exit 99; fi\nexit 1\n"
+	writeMockExec(cancelScript)
+	if err := adapter.Login(context.Background(), "work", profDir); err == nil {
+		t.Fatalf("expected error on canceled native login")
+	}
+	if got := readTok(); got != origTok {
+		t.Fatalf("expected original token restored on failed re-login, got %q", got)
+	}
+
+	// Ctrl+C exit after agy writes new token still succeeds and keeps new token.
+	interruptAfterWrite := "#!/bin/sh\nmkdir -p \"$HOME/.gemini/antigravity-cli\"\necho '{\"token\":{\"access_token\":\"new_tok\"}}' > \"$HOME/.gemini/antigravity-cli/antigravity-oauth-token\"\nexit 130\n"
+	writeMockExec(interruptAfterWrite)
+	if err := adapter.Login(context.Background(), "work", profDir); err != nil {
+		t.Fatalf("expected Login to succeed when new token was written before non-zero exit: %v", err)
+	}
+	if gotNew := readTok(); !strings.Contains(gotNew, "new_tok") {
+		t.Fatalf("expected new_tok persisted, got %q", gotNew)
+	}
+}
+
+func TestAgy_PrepareEnv_LoggedOutSetsSSHConnection(t *testing.T) {
+	t.Setenv("AIM_HOME", t.TempDir())
+	t.Setenv("AIM_REAL_HOME", t.TempDir())
+	adapter := NewAdapter()
+	profDir := t.TempDir()
+	if err := profile.MarkAgentLoggedOut(profDir, adapter.Name()); err != nil {
+		t.Fatalf("MarkAgentLoggedOut: %v", err)
+	}
+	env, err := adapter.PrepareEnv(context.Background(), "work", profDir)
+	if err != nil {
+		t.Fatalf("PrepareEnv: %v", err)
+	}
+	if env.Env["SSH_CONNECTION"] == "" {
+		t.Fatalf("expected SSH_CONNECTION set for logged-out profile to block host Keychain fallback")
 	}
 }
 
