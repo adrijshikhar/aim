@@ -432,35 +432,8 @@ func (a *Adapter) OAuthConfig(clientID, clientSecret string) oauth.ProviderConfi
 
 func (a *Adapter) Login(ctx context.Context, profileName, profileDir string) error {
 	clientID, clientSecret := getOAuthCredentials()
-	if clientID == "" {
-		bin := a.ResolveBinary()
-		if _, err := exec.LookPath(bin); err != nil {
-			return fmt.Errorf("OAuth client credentials not configured and '%s' binary not found in PATH", a.BinaryName())
-		}
-		realHome := config.RealHomeDir()
-		loginCfg, cfgErr := config.LoadConfig()
-		if cfgErr != nil {
-			logger.Debug("[agy] Failed to load config in Login: %v", cfgErr)
-		}
-		_ = a.SyncHostSettings(ctx, profileName, profileDir, loginCfg)
-		_ = bridgeSharedState(realHome, profileDir, profileName)
-		cmd := exec.CommandContext(ctx, bin)
-		cmd.Dir = profileDir
-		cmd.Env = a.BuildCleanEnv(profileName, profileDir, nil)
-		cmd.Stdin = os.Stdin
-		cmd.Stdout = os.Stdout
-		cmd.Stderr = os.Stderr
-		if err := cmd.Run(); err != nil {
-			return err
-		}
-		_ = profile.ClearAgentLoggedOut(profileDir, a.Name())
-		_ = profile.HarvestKeychainTokenToProfile(a.Name(), profileDir)
-		loginCfg, cfgErr = config.LoadConfig()
-		if cfgErr != nil {
-			logger.Debug("[agy] Failed to load config in Login: %v", cfgErr)
-		}
-		_ = a.SyncHostSettings(ctx, profileName, profileDir, loginCfg)
-		return nil
+	if clientID == "" || clientSecret == "" {
+		return a.loginWithNativeCLI(ctx, profileName, profileDir)
 	}
 	cfg := a.OAuthConfig(clientID, clientSecret)
 
@@ -513,6 +486,74 @@ func (a *Adapter) Login(ctx context.Context, profileName, profileDir string) err
 	return nil
 }
 
+func (a *Adapter) loginWithNativeCLI(ctx context.Context, profileName, profileDir string) error {
+	bin, err := exec.LookPath(a.ResolveBinary())
+	if err != nil {
+		return fmt.Errorf("OAuth client credentials not configured and '%s' binary not found in PATH", a.BinaryName())
+	}
+	realHome := config.RealHomeDir()
+	loginCfg, cfgErr := config.LoadConfig()
+	if cfgErr != nil {
+		logger.Debug("[agy] Failed to load config in Login: %v", cfgErr)
+	}
+	_ = a.SyncHostSettings(ctx, profileName, profileDir, loginCfg)
+	_ = bridgeSharedState(realHome, profileDir, profileName)
+
+	tokenPath := a.TokenPath(profileDir)
+	prevTokenData := stashExistingTokenFile(tokenPath)
+
+	cmd := exec.CommandContext(ctx, bin) //nolint:gosec // bin is resolved via exec.LookPath for adapter binary
+	cmd.Dir = profileDir
+	// SSH_CONNECTION puts agy into file-backed OAuth mode so it never reads or
+	// overwrites the host macOS Keychain and prompts cleanly for this profile.
+	cmd.Env = a.BuildCleanEnv(profileName, profileDir, map[string]string{
+		"SSH_CONNECTION": "127.0.0.1 50000 127.0.0.1 22",
+	})
+	cmd.Stdin = os.Stdin
+	cmd.Stdout = os.Stdout
+	cmd.Stderr = os.Stderr
+
+	runErr := cmd.Run()
+	hasNewToken := a.HasCredentials(profileDir)
+	if runErr != nil && !hasNewToken {
+		restoreTokenFile(tokenPath, prevTokenData)
+		return runErr
+	}
+	if !hasNewToken && len(prevTokenData) > 0 {
+		restoreTokenFile(tokenPath, prevTokenData)
+	}
+
+	_ = profile.ClearAgentLoggedOut(profileDir, a.Name())
+	loginCfg, cfgErr = config.LoadConfig()
+	if cfgErr != nil {
+		logger.Debug("[agy] Failed to load config in Login: %v", cfgErr)
+	}
+	_ = a.SyncHostSettings(ctx, profileName, profileDir, loginCfg)
+	return nil
+}
+
+func stashExistingTokenFile(tokenPath string) []byte {
+	root, err := os.OpenRoot(filepath.Dir(tokenPath))
+	if err != nil {
+		return nil
+	}
+	defer func() { _ = root.Close() }()
+	base := filepath.Base(tokenPath)
+	data, err := root.ReadFile(base)
+	if err != nil || len(data) == 0 {
+		return nil
+	}
+	_ = root.Remove(base)
+	return data
+}
+
+func restoreTokenFile(tokenPath string, data []byte) {
+	if len(data) == 0 {
+		return
+	}
+	_ = merge.AtomicWrite(tokenPath, data, 0o600)
+}
+
 func (a *Adapter) PrepareEnv(ctx context.Context, profileName, profileDir string) (agents.LaunchEnv, error) {
 	tokenDir := filepath.Join(profileDir, ".gemini", "antigravity-cli")
 	if err := os.MkdirAll(tokenDir, 0700); err != nil {
@@ -538,9 +579,9 @@ func (a *Adapter) PrepareEnv(ctx context.Context, profileName, profileDir string
 	logger.Debug("[agy] Resolved binary: %s", bin)
 
 	envMap := a.BaseLaunchEnv(profileName, profileDir, nil)
-	// Only set SSH_CONNECTION if profile has valid, healthy credentials on disk,
-	// to isolate file-based token reads without suppressing browser auto-open during login or re-auth.
-	if a.IsTokenHealthy(profileName, profileDir) {
+	// Set SSH_CONNECTION when profile has valid credentials on disk or was explicitly
+	// logged out so agy stays in file-only auth mode and never reads host Keychain.
+	if a.IsTokenHealthy(profileName, profileDir) || profile.IsAgentLoggedOut(profileDir, a.Name()) {
 		envMap["SSH_CONNECTION"] = "127.0.0.1 50000 127.0.0.1 22"
 	}
 
