@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.22.1](https://github.com/adrijshikhar/aim/compare/v0.22.0...v0.22.1) (2026-12-01)
+
+
+### Bug Fixes
+
+* **darwin,agy:** restore Library/Keychains bridging and agy native OAuth login ([#125](https://github.com/adrijshikhar/aim/issues/125)) ([6f46f5e](https://github.com/adrijshikhar/aim/commit/6f46f5ec38eba94582a3df4e1ff6277bbbba000e))
+
 ## [0.22.0](https://github.com/adrijshikhar/aim/compare/v0.21.0...v0.22.0) (2026-11-27)
 
 
