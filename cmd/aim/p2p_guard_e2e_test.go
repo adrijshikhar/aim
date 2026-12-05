@@ -8,12 +8,14 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -807,6 +809,80 @@ func TestP2PGuard_MA8_TamperDeleteHooksFile(t *testing.T) {
 			t.Fatalf("timed out waiting for supervisor to cancel context after hook truncation")
 		}
 	})
+}
+
+func TestLeaseHeartbeatRecoversViaLenderHostname(t *testing.T) {
+	const profileName = "lender:work"
+	baseDir := t.TempDir()
+	t.Setenv("AIM_HOME", baseDir)
+	profDir := filepath.Join(baseDir, "profiles", profileName)
+	if err := os.MkdirAll(profDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	cachedAddress := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, "VPN unavailable", http.StatusServiceUnavailable)
+	}))
+	defer cachedAddress.Close()
+
+	var reachable atomic.Bool
+	lender := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !reachable.Load() {
+			http.Error(w, "LAN unavailable", http.StatusServiceUnavailable)
+			return
+		}
+		if r.URL.Path != "/api/share/lease/status" || r.URL.Query().Get("lease_id") != "ls_reconnect" {
+			http.NotFound(w, r)
+			return
+		}
+		_, _ = io.WriteString(w, `{"lease_id":"ls_reconnect","active":true,"revoked":false,"expired":false}`)
+	}))
+	defer lender.Close()
+
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	meta := share.LeaseMeta{
+		LeaseID:        "ls_reconnect",
+		SourcePeer:     "lender",
+		SourceProfile:  "work",
+		LenderNodeID:   "lender",
+		BorrowerID:     "borrower",
+		Agent:          "codex",
+		ExpiresAt:      time.Now().Add(time.Hour),
+		LastVerifiedAt: time.Now().Add(-6 * time.Minute),
+	}
+	meta.Signature = share.SignLease(priv, meta.LeaseID, meta.LenderNodeID, meta.BorrowerID,
+		meta.SourceProfile, meta.Agent, meta.ExpiresAt.UTC().Format(time.RFC3339))
+	data, err := json.Marshal(meta)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(profDir, ".aim-lease.json"), data, 0600); err != nil {
+		t.Fatal(err)
+	}
+	store := share.NewStore(baseDir)
+	t.Cleanup(func() { _ = store.Close() })
+	if err := store.SavePeer(share.PeerInfo{
+		ID:        "lender",
+		HostName:  strings.Replace(lender.Listener.Addr().String(), "127.0.0.1", "localhost", 1),
+		VPNIP:     cachedAddress.Listener.Addr().String(),
+		PublicKey: pub,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	performLeaseHeartbeat(t.Context(), profDir, profileName)
+	if err := executeHookGuardForDir(baseDir, profDir, profileName, nil, io.Discard); err == nil {
+		t.Fatal("guard allowed a stale lease while the lender was unreachable")
+	}
+
+	reachable.Store(true)
+	performLeaseHeartbeat(t.Context(), profDir, profileName)
+	var output bytes.Buffer
+	if err := executeHookGuardForDir(baseDir, profDir, profileName, nil, &output); err != nil {
+		t.Fatalf("guard rejected the lease after the lender came back: %v\n%s", err, &output)
+	}
 }
 
 // MA-9 (Tamper: Pull Network Cable / Offline Stale):
