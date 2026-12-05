@@ -650,6 +650,10 @@ func assertCodexFileStore(t *testing.T, root *os.Root) {
 		!strings.Contains(s, `cli_auth_credentials_store = 'file'`) {
 		t.Fatalf("expected file credential store in config.toml, got:\n%s", s)
 	}
+	if !strings.Contains(s, `mcp_oauth_credentials_store = "file"`) &&
+		!strings.Contains(s, `mcp_oauth_credentials_store = 'file'`) {
+		t.Fatalf("expected file MCP OAuth credential store in config.toml, got:\n%s", s)
+	}
 }
 
 func TestCodexAdapter_PrepareEnv_EnforcesFileStore(t *testing.T) {
