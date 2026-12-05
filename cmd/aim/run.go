@@ -14,7 +14,6 @@ import (
 	"github.com/aim-cli/aim/internal/agents"
 	"github.com/aim-cli/aim/internal/config"
 	"github.com/aim-cli/aim/internal/logger"
-	"github.com/aim-cli/aim/internal/merge"
 	"github.com/aim-cli/aim/internal/oauth"
 	"github.com/aim-cli/aim/internal/presenter"
 	"github.com/aim-cli/aim/internal/profile"
@@ -727,13 +726,13 @@ func performLeaseHeartbeat(ctx context.Context, profDir, profileName string) {
 		return
 	}
 
-	// Resolve targetPeer from peers.json preferring VPNIP with fallback to .local
+	// Prefer the cached VPN address and keep the lender's hostname as a fallback.
 	baseDir := config.BaseDir()
 	if root := filepath.Dir(profDir); filepath.Base(root) == "profiles" {
 		baseDir = filepath.Dir(root)
 	}
 	store := share.NewStore(baseDir)
-	targetHost := targetPeer
+	targets := []string{targetPeer}
 	for _, p := range store.GetPeers() {
 		shortHost := strings.TrimSuffix(strings.ToLower(p.HostName), ".local")
 		if (meta.LenderNodeID != "" && p.ID == meta.LenderNodeID) ||
@@ -741,10 +740,11 @@ func performLeaseHeartbeat(ctx context.Context, profDir, profileName string) {
 			strings.EqualFold(shortHost, strings.ToLower(targetPeer)) ||
 			p.ID == targetPeer ||
 			p.VPNIP == targetPeer {
-			if p.VPNIP != "" {
-				targetHost = p.VPNIP
-			} else if p.HostName != "" {
-				targetHost = p.HostName
+			if p.HostName != "" {
+				targets[0] = p.HostName
+			}
+			if p.VPNIP != "" && !strings.EqualFold(p.VPNIP, targets[0]) {
+				targets = append([]string{p.VPNIP}, targets...)
 			}
 			break
 		}
@@ -752,35 +752,26 @@ func performLeaseHeartbeat(ctx context.Context, profDir, profileName string) {
 	_ = store.Close()
 
 	client := getShareClient(4319)
-	checkCtx, checkCancel := context.WithTimeout(ctx, 5*time.Second)
-	st, checkErr := client.CheckLeaseStatus(checkCtx, targetHost, meta.LeaseID)
-	checkCancel()
-	if checkErr != nil && !strings.Contains(targetHost, ".") && !strings.Contains(targetHost, ":") {
-		retryCtx, retryCancel := context.WithTimeout(ctx, 5*time.Second)
-		st, checkErr = client.CheckLeaseStatus(retryCtx, targetHost+".local", meta.LeaseID)
-		retryCancel()
+	check := func(target string) (*share.LeaseStatusResponse, error) {
+		checkCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		defer cancel()
+		return client.CheckLeaseStatus(checkCtx, target, meta.LeaseID)
 	}
-
-	if checkErr == nil && st != nil {
-		if st.Revoked || !st.Active {
-			// Target the exact lease ID probed by this heartbeat check.
-			// If .aim-lease.json was renewed with a different LeaseID while check was in-flight,
-			// RevokeLeaseByID safely discards this stale revocation without wiping the new lease.
-			mgr := share.NewLeaseManager(filepath.Dir(profDir))
-			_, _ = mgr.RevokeLeaseByID(meta.LeaseID)
+	for _, target := range targets {
+		if ctx.Err() != nil {
 			return
 		}
-
-		// Re-read .aim-lease.json from disk to avoid clobbering out-of-band renewals
-		latestData, err := os.ReadFile(leaseFile)
-		if err == nil {
-			var latestMeta share.LeaseMeta
-			if json.Unmarshal(latestData, &latestMeta) == nil && !latestMeta.Revoked {
-				latestMeta.LastVerifiedAt = time.Now()
-				if updated, err := json.MarshalIndent(latestMeta, "", "  "); err == nil {
-					_ = merge.AtomicWrite(leaseFile, updated, 0o600)
-				}
-			}
+		status, err := check(target)
+		if err != nil && ctx.Err() == nil && !strings.ContainsAny(target, ".:") {
+			status, err = check(target + ".local")
 		}
+		if err != nil || status == nil || status.LeaseID != meta.LeaseID {
+			continue
+		}
+		mgr := share.NewLeaseManager(filepath.Dir(profDir))
+		if err := mgr.RecordLeaseHeartbeat(profileName, meta.LeaseID, status.Active && !status.Revoked && !status.Expired); err != nil {
+			logger.Debug("[supervisor] failed to record heartbeat for %q: %v", profileName, err)
+		}
+		return
 	}
 }

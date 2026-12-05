@@ -285,11 +285,15 @@ func copyHostConfig(realHome, profileCodexDir string) {
 }
 
 //nolint:gosec // G101: TOML config setting name, not a credential value.
-const codexCredStoreKey = "cli_auth_credentials_store"
+const (
+	codexCredStoreKey         = "cli_auth_credentials_store"
+	codexMCPOAuthCredStoreKey = "mcp_oauth_credentials_store"
+)
 
-// ensureCodexFileStore guarantees cli_auth_credentials_store = "file" in
-// <codexDir>/config.toml so Codex CLI isolates auth in $CODEX_HOME/auth.json
-// instead of mutating the shared macOS host Keychain.
+// ensureCodexFileStore guarantees cli_auth_credentials_store = "file" and
+// mcp_oauth_credentials_store = "file" in <codexDir>/config.toml so Codex CLI
+// isolates auth and MCP OAuth credentials in $CODEX_HOME instead of mutating
+// the shared macOS host Keychain.
 func ensureCodexFileStore(codexDir string) error {
 	var data []byte
 	if root, err := os.OpenRoot(codexDir); err == nil {
@@ -303,11 +307,19 @@ func ensureCodexFileStore(codexDir string) error {
 		return err
 	}
 
-	updated, changed, err := setTopLevelTOMLString(data, codexCredStoreKey, "file")
-	if err != nil {
-		return err
+	updated := data
+	anyChanged := false
+	for _, key := range []string{codexCredStoreKey, codexMCPOAuthCredStoreKey} {
+		next, changed, err := setTopLevelTOMLString(updated, key, "file")
+		if err != nil {
+			return err
+		}
+		updated = next
+		if changed {
+			anyChanged = true
+		}
 	}
-	if !changed && len(data) > 0 {
+	if !anyChanged && len(data) > 0 {
 		return nil
 	}
 	return merge.AtomicWrite(filepath.Join(codexDir, "config.toml"), updated, 0o600)

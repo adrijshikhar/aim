@@ -484,6 +484,18 @@ func (m *LeaseManager) ScrubCredentials(targetDir string) {
 
 // RevokeLease marks a local profile as revoked and immediately scrubs all credentials from disk.
 func (m *LeaseManager) RevokeLease(localProfileName string) error {
+	return m.updateLeaseStatus(localProfileName, "", false)
+}
+
+// RecordLeaseHeartbeat applies the lender's response only to the lease that was checked.
+func (m *LeaseManager) RecordLeaseHeartbeat(localProfileName, leaseID string, active bool) error {
+	if leaseID == "" {
+		return fmt.Errorf("empty lease_id")
+	}
+	return m.updateLeaseStatus(localProfileName, leaseID, active)
+}
+
+func (m *LeaseManager) updateLeaseStatus(localProfileName, leaseID string, active bool) error {
 	if localProfileName == "" || localProfileName == "." || localProfileName == ".." ||
 		strings.Contains(localProfileName, "/") || strings.Contains(localProfileName, "\\") {
 		return fmt.Errorf("invalid profile name: %q", localProfileName)
@@ -514,13 +526,25 @@ func (m *LeaseManager) RevokeLease(localProfileName string) error {
 	if err := json.Unmarshal(data, &meta); err != nil {
 		return err
 	}
-	meta.Revoked = true
+	if leaseID != "" && meta.LeaseID != leaseID {
+		return nil
+	}
+	if active {
+		if meta.Revoked {
+			return nil
+		}
+		meta.LastVerifiedAt = time.Now()
+	} else {
+		meta.Revoked = true
+	}
 	updated, err := json.MarshalIndent(meta, "", "  ")
 	if err != nil {
 		return err
 	}
 	writeErr := merge.AtomicWrite(metaFile, updated, 0o600)
-	m.ScrubCredentials(cleanTargetDir)
+	if !active {
+		m.ScrubCredentials(cleanTargetDir)
+	}
 	return writeErr
 }
 
