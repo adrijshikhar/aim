@@ -5,6 +5,7 @@ import { createOpenAICompatible } from '@ai-sdk/openai-compatible';
 const tinkerApiKey = process.env.TINKER_API_KEY || process.env.OPENAI_API_KEY || 'tinker-key';
 const tinkerBaseUrl = process.env.TINKER_API_BASE_URL || 'https://tinker.thinkingmachines.dev/services/tinker-prod/oai/api/v1';
 const tinkerModel = process.env.TINKER_MODEL || 'thinkingmachines/Inkling';
+const appUrl = new URL(process.env.APP_URL || 'http://127.0.0.1:18480');
 
 const tinker = createOpenAICompatible({
   name: 'tinker',
@@ -17,10 +18,10 @@ export default {
     {
       engine: web(),
       app: {
-        url: process.env.APP_URL || 'http://127.0.0.1:18480',
+        url: appUrl.href,
         command: {
           executable: 'go',
-          args: ['run', 'github.com/aim-cli/aim/cmd/aim', 'web', '--foreground', '--port', '18480', '--no-open'],
+          args: ['run', 'github.com/aim-cli/aim/cmd/aim', 'web', '--foreground', '--port', appUrl.port || '18480', '--no-open'],
           reuseExisting: true,
           log: '.e2e/logs/app.log',
         },
