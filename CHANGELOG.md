@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.22.2](https://github.com/adrijshikhar/aim/compare/v0.22.1...v0.22.2) (2026-12-05)
+
+
+### Bug Fixes
+
+* recover AIM lease heartbeats and persist Codex MCP credentials ([#127](https://github.com/adrijshikhar/aim/issues/127)) ([b71c01d](https://github.com/adrijshikhar/aim/commit/b71c01d62ff57ff201a9b7de3624763c36ae4b98))
+
 ## [0.22.1](https://github.com/adrijshikhar/aim/compare/v0.22.0...v0.22.1) (2026-12-01)
 
 
