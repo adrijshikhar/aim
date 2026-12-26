@@ -16,6 +16,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -25,13 +26,19 @@ import (
 type answeringPeer struct {
 	claim PingResponse
 	key   ed25519.PrivateKey
+	then  *PingResponse // what it claims from the second ping on, when that is something else
 }
 
 // discoveryTo returns a discovery service whose every connection reaches peer, whatever name was dialled.
 func discoveryTo(t *testing.T, store *ShareStore, peer *answeringPeer) *DiscoveryService {
 	t.Helper()
+	var pings atomic.Int32
 	answer := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		data, err := peer.claim.MarshalJSON()
+		claim := peer.claim
+		if pings.Add(1) > 1 && peer.then != nil {
+			claim = *peer.then
+		}
+		data, err := claim.MarshalJSON()
 		if err != nil {
 			t.Error(err)
 		}

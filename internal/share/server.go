@@ -713,7 +713,11 @@ func (s *Server) handlePoll(w http.ResponseWriter, r *http.Request) {
 							http.Error(w, "lease has expired or was revoked", http.StatusGone)
 							return
 						}
-						payload, _ := s.packageCredentials(gl.ProfileName, gl.Agent)
+						payload, err := s.packageCredentials(gl.ProfileName, gl.Agent)
+						if err != nil {
+							http.Error(w, "failed to read credentials: "+err.Error(), http.StatusInternalServerError)
+							return
+						}
 						w.Header().Set("Content-Type", "application/json")
 						_ = json.NewEncoder(w).Encode(LeaseResponse{
 							Status:       "approved",

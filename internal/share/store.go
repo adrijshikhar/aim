@@ -1,6 +1,7 @@
 package share
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -8,6 +9,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -47,40 +49,49 @@ func (s *ShareStore) DBError() error {
 	return s.dbErr
 }
 
+// EnableProfile shares a profile, or changes the settings of a shared one. The dashboard calls this for every change of
+// a setting, with the agent that it shows for the profile, so agent and limit of a profile shared before stay.
 func (s *ShareStore) EnableProfile(profileName, agent string, autoApprove bool, ttl time.Duration) error {
+	return s.enableProfile(SharedProfileConfig{Name: profileName, Agent: agent, AutoApprove: autoApprove, MaxLeaseTTL: ttl})
+}
+
+// EnableProfileFor shares a profile for agent alone, or without a limit when agent is "all".
+func (s *ShareStore) EnableProfileFor(profileName, agent string, autoApprove bool, ttl time.Duration) error {
+	limit := []string{agent}
+	if agent == "all" {
+		limit = []string{}
+	} else if !canBeLent(agent) {
+		return fmt.Errorf("unknown agent %q: use claude, codex, gemini, agy or all", agent)
+	}
+	return s.enableProfile(SharedProfileConfig{Name: profileName, Agent: agent, Agents: limit, AutoApprove: autoApprove, MaxLeaseTTL: ttl})
+}
+
+// enableProfile saves shared as enabled. What it does not set, by a nil Agents or no MaxLeaseTTL, keeps its saved value.
+func (s *ShareStore) enableProfile(shared SharedProfileConfig) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
 	configs := s.loadSharesLocked()
-	found := false
-	for i := range configs {
-		if configs[i].Name == profileName {
-			configs[i].Agent = agent
-			configs[i].AutoApprove = autoApprove
-			if ttl > 0 {
-				configs[i].MaxLeaseTTL = ttl
-			} else if configs[i].MaxLeaseTTL <= 0 {
-				configs[i].MaxLeaseTTL = 4 * time.Hour
-			}
-			configs[i].Enabled = true
-			found = true
-			break
+	index := slices.IndexFunc(configs, func(c SharedProfileConfig) bool { return c.Name == shared.Name })
+	if index >= 0 {
+		saved := configs[index]
+		if shared.Agents == nil {
+			shared.Agent, shared.Agents = cmp.Or(saved.Agent, shared.Agent), saved.Agents
+		}
+		if shared.MaxLeaseTTL <= 0 {
+			shared.MaxLeaseTTL = saved.MaxLeaseTTL
 		}
 	}
-	if !found {
-		effTTL := ttl
-		if effTTL <= 0 {
-			effTTL = 4 * time.Hour
-		}
-		configs = append(configs, SharedProfileConfig{
-			Name:        profileName,
-			Agent:       agent,
-			AutoApprove: autoApprove,
-			MaxLeaseTTL: effTTL,
-			Enabled:     true,
-		})
+	if shared.MaxLeaseTTL <= 0 {
+		shared.MaxLeaseTTL = 4 * time.Hour
 	}
-	return s.saveSharesLocked(configs)
+	shared.Enabled = true
+	if index < 0 {
+		return s.saveSharesLocked(append(configs, shared))
+	}
+	updated := slices.Clone(configs)
+	updated[index] = shared
+	return s.saveSharesLocked(updated)
 }
 
 // RegisterProfile records or updates profile sharing settings without forcibly enabling it if it was disabled.

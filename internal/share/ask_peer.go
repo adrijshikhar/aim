@@ -71,7 +71,8 @@ func peerAddresses(peers PeerSource, name string) []string {
 
 	peer, err := pinnedPeer(peers, name)
 	// Without a saved key there is one address at most to ask, and the error about it should show the user's own words.
-	if err != nil || strings.Contains(name, ":") || peer.addedAs(name) {
+	otherPort := func(a string) bool { return hasPort(a) && normalizePeerName(a) == normalizePeerName(name) }
+	if err != nil || strings.Contains(name, ":") || peer.addedAs(name) && !slices.ContainsFunc(peer.Addresses, otherPort) {
 		add(name)
 	}
 	belongsToPeer := func(address string) bool {
@@ -100,12 +101,18 @@ func hasPort(address string) bool {
 	return err == nil
 }
 
-// AskLender is AskPeer for the lender of a lease. It asks nobody when the lender's name leads to another key than the
-// one the lease was accepted with: another machine can go by that name or address by now.
+// AskLender is AskPeer for the lender of a lease. It asks nobody when the key that the lease was accepted with is no
+// longer saved: another machine can go by the lender's name or address by now.
 func AskLender[T any](ctx context.Context, peers PeerSource, lease *LeaseMeta, timeout time.Duration, ask func(ctx context.Context, address string) (T, error)) (T, string, error) {
+	var none T
 	name, key := lease.Lender(peers)
-	if _, saved := KnownPeer(peers, name); key == nil && saved != nil {
-		var none T
+	_, saved := KnownPeer(peers, name)
+	if key == nil && saved == nil && len(lease.LenderKey) == ed25519.PublicKeySize {
+		return none, "", &peerTrustError{ErrPeerNotPinned, fmt.Sprintf(
+			"the teammate who lent this profile (%s) is no longer saved, so aim sent nothing; run 'aim share peer add %s' to add them again",
+			name, ShellWord(name))}
+	}
+	if key == nil && saved != nil {
 		return none, "", &peerTrustError{ErrPeerKeyMismatch, fmt.Sprintf(
 			"%s is saved with another identity key than the one this profile was lent with, so aim sent nothing; "+
 				"if your teammate confirms the new key, ask for a new lease with 'aim share request %s %s'",

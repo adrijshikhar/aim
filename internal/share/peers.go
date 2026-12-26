@@ -159,7 +159,9 @@ func (s *ShareStore) refreshPeer(saved, seen PeerInfo) (PeerInfo, error) {
 	err := s.updatePeers(func(peers []PeerInfo) ([]PeerInfo, error) {
 		updated := slices.Clone(peers)
 		for i, p := range updated {
-			if p.ID != saved.ID || p.HostName != saved.HostName || !bytes.Equal(p.PublicKey, saved.PublicKey) {
+			// Peers without a key can claim the same names, and only the address the user typed tells them apart.
+			if p.ID != saved.ID || p.HostName != saved.HostName || !bytes.Equal(p.PublicKey, saved.PublicKey) ||
+				len(saved.PublicKey) == 0 && !slices.Equal(p.Addresses, saved.Addresses) {
 				continue
 			}
 			p.LastSeen = seen.LastSeen
@@ -217,11 +219,16 @@ func sameMachine(saved, peer PeerInfo) bool {
 		slices.ContainsFunc(peer.Addresses, saved.addedAs)
 }
 
+// mergeAddresses adds the addresses that are new. One that differs from a saved address in its port replaces it: the
+// peer has just answered there.
 func mergeAddresses(saved, added []string) []string {
 	merged := slices.Clone(saved)
 	for _, a := range added {
-		if !(PeerInfo{Addresses: merged}).addedAs(a) {
+		same := func(m string) bool { return normalizePeerName(m) == normalizePeerName(a) }
+		if index := slices.IndexFunc(merged, same); index < 0 {
 			merged = append(merged, a)
+		} else if hasPort(a) || hasPort(merged[index]) {
+			merged[index] = a
 		}
 	}
 	return merged

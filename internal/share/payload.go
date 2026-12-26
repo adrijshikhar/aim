@@ -42,7 +42,7 @@ type payloadRule struct {
 	nested string
 	// tail allows garbage after the JSON object, which is cut off.
 	tail bool
-	// plain allows content that is no JSON object, which passes unchanged.
+	// plain allows content that is no JSON object or list, which passes unchanged.
 	plain bool
 	// withheld marks a file that older versions lent whole. It is neither lent nor installed now.
 	withheld bool
@@ -103,7 +103,7 @@ func sanitizePayloadFile(rel string, data []byte) ([]byte, error) {
 		return nil, nil
 	}
 	out := data
-	if len(rule.keys) > 0 && (!rule.plain || startsObject(data)) {
+	if len(rule.keys) > 0 && (!rule.plain || startsJSON(data)) {
 		kept, err := keepKeys(data, rule)
 		if err != nil {
 			// The parser's own message is left out because it quotes the file.
@@ -159,16 +159,18 @@ func pickKeys(all map[string]json.RawMessage, keys []string) map[string]json.Raw
 	return kept
 }
 
-// keepOneCodexLogin drops the login that Codex does not use: its file can hold an API key and a ChatGPT login side by
-// side. Codex goes by auth_mode, and without one an API key wins.
+// keepOneCodexLogin drops the logins that Codex does not use: its file can hold an API key and a ChatGPT login side by
+// side, and either next to Bedrock keys. Codex goes by auth_mode, and without one an API key wins.
 func keepOneCodexLogin(auth map[string]json.RawMessage) {
 	mode := jsonString(auth["auth_mode"])
-	switch {
-	case mode == "apikey", mode == "" && jsonString(auth[codexAPIKey]) != "":
+	usesKey := mode == "apikey" || mode == "" && jsonString(auth[codexAPIKey]) != ""
+	usesTokens := mode == "chatgpt" || mode == "chatgptAuthTokens" || mode == "" && !usesKey
+	if !usesKey && mode != "" {
+		delete(auth, codexAPIKey)
+	}
+	if !usesTokens {
 		delete(auth, "tokens")
 		delete(auth, "last_refresh")
-	case mode != "":
-		delete(auth, codexAPIKey)
 	}
 }
 
@@ -191,10 +193,24 @@ func hasOAuthToken(data []byte) bool {
 }
 
 func hasGeminiLogin(data []byte) bool {
-	return len(bytes.TrimSpace(data)) > 0 && (!startsObject(data) || hasOAuthToken(data))
+	return len(bytes.TrimSpace(data)) > 0 && (!startsJSON(data) || hasOAuthToken(data))
 }
 
-func startsObject(data []byte) bool { return bytes.HasPrefix(bytes.TrimSpace(data), []byte("{")) }
+// canBeLent reports whether a lease can hold a login of agent.
+func canBeLent(agent string) bool {
+	for _, rule := range payloadRules {
+		if rule.agent == agent && rule.signsIn != nil {
+			return true
+		}
+	}
+	return false
+}
+
+// startsJSON reports whether data looks like a JSON object or list, and so like no plain token.
+func startsJSON(data []byte) bool {
+	trimmed := bytes.TrimSpace(data)
+	return len(trimmed) > 0 && (trimmed[0] == '{' || trimmed[0] == '[')
+}
 
 func holdsToken(m map[string]json.RawMessage) bool {
 	return jsonString(m["access_token"]) != "" || jsonString(m["refresh_token"]) != ""
@@ -252,20 +268,19 @@ func PackageProfileCredentials(profilesDir, profileName, agent string) (*SharePa
 	return packageAgents(profilesDir, profileName, []string{agent})
 }
 
-// PackageSharedProfile is PackageProfileCredentials within the limits of what the user shared: a profile that is
-// shared for certain agents lends no other login, and no agent at all is no request for every login.
+// PackageSharedProfile is PackageProfileCredentials within the limits of what the user shared: a profile that is no
+// longer shared lends nothing, one that is shared for certain agents lends no other login, and no agent at all is no
+// request for every login.
 func PackageSharedProfile(store *ShareStore, profilesDir, profileName, agent string) (*SharePayload, error) {
 	if agent == "" {
 		return nil, fmt.Errorf("profile %q is not signed in to an agent it is shared for", profileName)
 	}
-	var sharedFor []string
-	if store != nil {
-		for _, p := range store.GetAllSharedProfiles() {
-			if p.Name == profileName {
-				sharedFor = p.Agents
-			}
-		}
+	shared := store.GetAllSharedProfiles()
+	index := slices.IndexFunc(shared, func(p SharedProfileConfig) bool { return p.Name == profileName })
+	if index < 0 {
+		return nil, fmt.Errorf("profile %q is not shared", profileName)
 	}
+	sharedFor := shared[index].Agents
 	switch {
 	case len(sharedFor) == 0:
 		return PackageProfileCredentials(profilesDir, profileName, agent)
@@ -279,10 +294,15 @@ func PackageSharedProfile(store *ShareStore, profilesDir, profileName, agent str
 }
 
 func packageAgents(profilesDir, profileName string, agents []string) (*SharePayload, error) {
-	cleanProfilesRoot := filepath.Clean(profilesDir)
-	profDir := filepath.Clean(filepath.Join(profilesDir, profileName))
-	if !strings.HasPrefix(profDir, cleanProfilesRoot+string(filepath.Separator)) {
-		return nil, fmt.Errorf("invalid profile name %q: path traversal", profileName)
+	if err := profile.ValidateProfileName(profileName); err != nil {
+		return nil, err
+	}
+	profDir := filepath.Join(profilesDir, profileName)
+	// Checked once more for every file, but the Keychain would answer for a linked profile too.
+	if root, err := openRealRoot(profDir); err == nil {
+		_ = root.Close()
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return nil, fmt.Errorf("profile %q is not lent: %w", profileName, err)
 	}
 
 	files := make(map[string]string)
@@ -314,8 +334,9 @@ func packageAgentFiles(profDir, agent string, files map[string]string) {
 		}
 	}
 
-	// Without a login on disk, read it from the Keychain item scoped to this profile, never from another one.
-	if agent == agentClaude && len(found[claudeCredentialsFile]) == 0 {
+	// Without a login on disk, read it from the Keychain item scoped to this profile, never from another one. A logout
+	// that could not reach the Keychain leaves the item there.
+	if agent == agentClaude && len(found[claudeCredentialsFile]) == 0 && !profile.IsAgentLoggedOut(profDir, agentClaude) {
 		item := profile.ReadScopedClaudeKeychainCredentials(filepath.Join(profDir, ".claude"))
 		if data, err := sanitizePayloadFile(claudeCredentialsFile, item); err == nil && len(data) > 0 {
 			found[claudeCredentialsFile] = data

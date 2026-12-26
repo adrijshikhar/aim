@@ -106,6 +106,7 @@ aim share serve
 # 2. Expose a local profile for teammates
 aim share enable work --agent claude --auto-approve --ttl 4h    # auto-approve mode
 aim share enable bby --agent agy --ttl 2h                       # manual request mode
+aim share enable work --agent all                               # lend every agent the profile is signed in to
 aim share disable work                                          # stop sharing a profile
 
 # 3. Connect to a teammate machine (by hostname or VPN IP) and compare key fingerprints (see below)
@@ -128,9 +129,9 @@ aim share release teammate-mac:work
 
 **Encrypted transport.** Between machines, credentials travel only over TLS 1.3, and only from the machine whose identity key you saved. Plain HTTP is left for connections within one machine (loopback) and for the first contact with a new teammate, which carries no credentials: `aim share peer add` asks the address who it is, saves the key it gets and refuses a different one for that peer later. Check that first contact once: it prints the peer's key fingerprint (the dashboard shows it too when you connect a teammate), and `aim share status` on your teammate's machine must show the same `SHA256:...` value as its own. Compare them in person or by phone. If they differ, or if aim later warns about a possible interception, remove the peer with `aim share peer rm` and sort it out before you add it again.
 
-**What a lease carries.** Only the login of the agent you ask for, including its refresh token, and for Claude also the account details and the onboarding state. If the profile is not signed in to that agent, the request fails. MCP servers, hooks, project paths, Codex `config.toml` and Google Cloud credentials are not lent, and the borrower's aim drops them if a lender sends them anyway.
+**What a lease carries.** `--agent` limits a shared profile to that one agent, whatever a teammate asks for; without it, or shared from the dashboard, a profile lends any agent it is signed in to. Profiles shared with an older version have no limit until you share them again with `--agent`. A lease holds only the login of the agent you ask for, including its refresh token, and for Claude also the account details and the onboarding state. If the profile is not signed in to that agent, the request fails. MCP servers, hooks, project paths, Codex `config.toml` and Google Cloud credentials are not lent, and the borrower's aim drops them if a lender sends them anyway.
 
-Lender and borrower both need a version of aim newer than 0.22.3. If either side is older, no credentials are sent. Leases that you already borrowed need it too: the lease check is encrypted as well, so while the lender still runs an older version, Claude, Codex and Antigravity sessions on a lease pause about five minutes after you update. Gemini CLI has no such check, so a Gemini lease goes on until it expires.
+Lender and borrower both need a version of aim newer than 0.22.3. If either side is older, no credentials are sent. A teammate you added while they ran an older version has no key saved: once both sides are updated, run `aim share peer add` for them again and compare fingerprints. Leases that you already borrowed need it too: the lease check is encrypted as well, so while the lender still runs an older version, Claude, Codex and Antigravity sessions on a lease pause about five minutes after you update. Gemini CLI has no such check, so a Gemini lease goes on until it expires.
 
 **Auto-approve lends to the whole network.** The lender does not verify who asks: with `--auto-approve`, any device on your LAN or VPN can borrow the profile, and the name shown in a manual request is only what the requester claims. Use manual approval on networks you do not fully trust, and check with your teammate before you approve.
 

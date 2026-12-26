@@ -670,7 +670,7 @@ export function NetworkView({ profiles = [] }: NetworkViewProps) {
       await revokeShareLease(leaseId);
       toast({
         title: 'Lease Revoked',
-        description: `Revoked credential lease ${leaseId}. Teammate sandbox access disabled.`,
+        description: `Revoked credential lease ${leaseId}. Your teammate's aim removes the credentials at its next lease check at the latest.`,
         variant: 'success',
       });
       await loadStatus(false);
@@ -847,11 +847,18 @@ export function NetworkView({ profiles = [] }: NetworkViewProps) {
 
   const handleRequestLease = async () => {
     if (!selectedPeer || !selectedProfile) return;
+    if (!selectedPeer.public_key) {
+      toast({
+        title: 'Teammate Has No Identity Key',
+        description: `aim cannot verify who answers as ${selectedPeer.hostname}. Once they have updated aim, connect them again and compare fingerprints.`,
+        variant: 'destructive',
+      });
+      return;
+    }
     setIsRequesting(true);
     try {
       const res = await requestShareLease({
-        // A teammate saved without a key gets the error about their address: the host name can lead to someone else.
-        peer: selectedPeer.public_key ? selectedPeer.hostname : selectedPeer.addresses?.[0] || selectedPeer.vpn_ip,
+        peer: selectedPeer.hostname,
         public_key: selectedPeer.public_key,
         profile: selectedProfile,
         agent: selectedAgent,
@@ -1503,7 +1510,7 @@ export function NetworkView({ profiles = [] }: NetworkViewProps) {
                 <div className="mb-4 flex items-center justify-between px-3.5 py-2 rounded-geist border border-accent-cyan/30 bg-accent-cyan/5 text-accent-cyan text-xs font-mono animate-in fade-in duration-150">
                   <div className="flex items-center gap-2">
                     <RotateCw className="h-3.5 w-3.5 animate-spin shrink-0" />
-                    <span>Scanning subnet mesh for teammates &amp; profile statuses...</span>
+                    <span>Refreshing saved teammates &amp; profile statuses...</span>
                   </div>
                   <span className="text-[11px] opacity-70">Live polling</span>
                 </div>
@@ -1635,7 +1642,7 @@ export function NetworkView({ profiles = [] }: NetworkViewProps) {
                         <div className="flex items-center gap-2">
                           <AlertTriangle className="h-4 w-4 text-status-warning shrink-0" />
                           <span className="text-foreground">
-                            Global Sharing is currently <strong>Off</strong>. Teammates cannot see your profiles or request leases until sharing is enabled.
+                            Global Sharing is currently <strong>Off</strong>. Teammates can see and request only profiles with an active schedule.
                           </span>
                         </div>
                         <div className="flex items-center gap-2 shrink-0">
@@ -2445,7 +2452,7 @@ export function NetworkView({ profiles = [] }: NetworkViewProps) {
                   <span className="text-xs font-semibold text-foreground">Global Sharing is Currently Off</span>
                 </div>
                 <p className="text-xs text-muted-foreground max-w-xl">
-                  Your node is completely private. Teammates cannot see your profiles or request leases until sharing is enabled.
+                  Teammates can see and request only profiles with an active schedule. Leases that you already granted go on until they expire or you revoke them.
                 </p>
               </div>
               <div className="flex items-center gap-2 shrink-0">
@@ -3394,7 +3401,7 @@ export function NetworkView({ profiles = [] }: NetworkViewProps) {
               </DialogTitle>
             </div>
             <DialogDescription className="text-xs text-[#888888] pt-1.5 font-sans">
-              Are you sure you want to revoke this lease? Teammate credentials and sandbox access will be disabled immediately.
+              Are you sure you want to revoke this lease? Your teammate's aim removes the credentials when it hears of it, or at its next lease check. While their machine is offline, the credentials stay there.
             </DialogDescription>
           </DialogHeader>
 

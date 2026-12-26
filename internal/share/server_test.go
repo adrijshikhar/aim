@@ -1171,6 +1171,10 @@ func TestServer_NeverLendsAnotherAgentThanTheOneAskedFor(t *testing.T) {
 		for _, tt := range []struct{ asked, want string }{{"codex", ""}, {"claude", "claude"}, {"", "claude"}} {
 			t.Run(fmt.Sprintf("auto=%v agent=%q", autoApprove, tt.asked), func(t *testing.T) {
 				srv, store := newLenderNode(t, autoApprove)
+				writeProfileFiles(t, filepath.Join(srv.profilesDir, "work"), map[string]string{".codex/auth.json": fakeCodexLogin})
+				if err := store.EnableProfileFor("work", "claude", autoApprove, 4*time.Hour); err != nil {
+					t.Fatal(err)
+				}
 				body := fmt.Sprintf(`{"requester_id":"borrower","profile_name":"work","agent":%q,"requested_hours":2}`, tt.asked)
 				req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/api/share/request", strings.NewReader(body))
 				req.RemoteAddr, req.Host = "127.0.0.1:50000", "localhost:4319"

@@ -197,6 +197,7 @@ func TestShareRenewCommand_WithMockServer(t *testing.T) {
 	_ = store.SavePeer(share.PeerInfo{
 		ID:        tsAddr,
 		HostName:  tsAddr,
+		VPNIP:     "127.0.0.1",
 		PublicKey: pub,
 	})
 	_ = store.Close()
@@ -336,8 +337,11 @@ func TestShareRenewCommand_WithMockServer(t *testing.T) {
 	if err := cmd.Execute(); err != nil {
 		t.Fatalf("expected successful renewal with slash format, got err: %v", err)
 	}
-	if lastAgent != "claude" {
-		t.Errorf("the renewal asked for %q, want the agent that was lent", lastAgent)
+	mu.Lock()
+	renewedAgent := lastAgent
+	mu.Unlock()
+	if renewedAgent != "claude" {
+		t.Errorf("the renewal asked for %q, want the agent that was lent", renewedAgent)
 	}
 	if !strings.Contains(buf.String(), "Successfully renewed lease") {
 		t.Errorf("expected success message, got: %s", buf.String())

@@ -145,7 +145,8 @@ type PendingRequestInfo struct {
 	ExpiresAt time.Time    `json:"expires_at"`
 }
 
-// RequestLifetime is how long a lease request waits for approval, and then for the borrower to collect the lease.
+// RequestLifetime is how long a lease request waits for approval. The dashboard also gives a borrower that long to
+// collect an approved lease before it takes the lease for returned.
 const RequestLifetime = 30 * time.Minute
 
 type ShareRequestRecord struct {

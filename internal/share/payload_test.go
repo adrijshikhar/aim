@@ -374,7 +374,7 @@ func TestInstallLease_FiltersIncomingPayload(t *testing.T) {
 		}
 	}
 
-	name, err := installTestLease(mgr, "alice", "work", leaseWith("ls-1", "claude", agents, wholeLenderFiles()))
+	name, err := installTestLease(mgr, "alice", "work", leaseWith("ls-1", "all", agents, wholeLenderFiles()))
 	if err != nil {
 		t.Fatalf("old payload was refused: %v", err)
 	}
@@ -386,7 +386,7 @@ func TestInstallLease_FiltersIncomingPayload(t *testing.T) {
 		".gemini/antigravity-cli/config.json": `{"borrower":true}`,
 	}
 	writeProfileFiles(t, filepath.Join(profilesDir, name), own)
-	if _, err := installTestLease(mgr, "alice", "work", leaseWith("ls-2", "claude", agents, wholeLenderFiles())); err != nil {
+	if _, err := installTestLease(mgr, "alice", "work", leaseWith("ls-2", "all", agents, wholeLenderFiles())); err != nil {
 		t.Fatalf("renewal was refused: %v", err)
 	}
 	assertInstalled(t, name, own)
@@ -446,18 +446,18 @@ func TestInstallLease_RejectsMalformedJSON(t *testing.T) {
 					}
 				}
 
-				_, err := installTestLease(mgr, "alice", "work", leaseWith("ls-1", "codex", nil, bad))
+				_, err := installTestLease(mgr, "alice", "work", leaseWith("ls-1", "all", nil, bad))
 				assertRejected(err)
 				if entries, _ := filepath.Glob(filepath.Join(profilesDir, "alice*")); len(entries) != 0 {
 					t.Errorf("a rejected lease left %v behind", entries)
 				}
 
-				name, err := installTestLease(mgr, "alice", "work", leaseWith("ls-2", "claude", nil, lentFiles()))
+				name, err := installTestLease(mgr, "alice", "work", leaseWith("ls-2", "all", nil, lentFiles()))
 				if err != nil {
 					t.Fatal(err)
 				}
 				before := filesOnDisk(t, filepath.Join(profilesDir, name))
-				_, err = installTestLease(mgr, "alice", "work", leaseWith("ls-3", "codex", nil, bad))
+				_, err = installTestLease(mgr, "alice", "work", leaseWith("ls-3", "all", nil, bad))
 				assertRejected(err)
 				assertSameFiles(t, filesOnDisk(t, filepath.Join(profilesDir, name)), before)
 			})
@@ -640,6 +640,7 @@ func TestSanitizePayloadFile_KeepsOnlyUsableLogins(t *testing.T) {
 		{"codex ChatGPT mode with only an API key", codexCredentialsFile, `{"auth_mode":"chatgpt","OPENAI_API_KEY":"k"}`, ""},
 		{"codex signed out", codexCredentialsFile, `{"OPENAI_API_KEY":null,"tokens":null}`, ""},
 		{"codex Bedrock keys", codexCredentialsFile, `{"auth_mode":"bedrockApiKey","bedrock_api_key":{"api_key":"PLANTED"}}`, ""},
+		{"codex Bedrock keys beside an earlier login", codexCredentialsFile, `{"auth_mode":"bedrockApiKey","OPENAI_API_KEY":"PLANTED","tokens":{"refresh_token":"PLANTED"}}`, ""},
 		{"codex token that is no string", codexCredentialsFile, `{"tokens":{"access_token":{}}}`, ""},
 		{"agy flat token", agyFile, `{"access_token":"a","expiry":"2030-01-01T00:00:00Z"}`, `{"access_token":"a","expiry":"2030-01-01T00:00:00Z"}`},
 		{"agy without a token", agyFile, `{"token":{"token_type":"Bearer"}}`, ""},
@@ -660,6 +661,9 @@ func TestSanitizePayloadFile_KeepsOnlyUsableLogins(t *testing.T) {
 	}
 	if _, err := sanitizePayloadFile(codexCredentialsFile, []byte(fakeCodexLogin+" tail")); err == nil {
 		t.Error("only agy files may have a tail")
+	}
+	if got, err := sanitizePayloadFile(".gemini/gemini-oauth-token", []byte(`[{"client_secret":"PLANTED"}]`)); err == nil {
+		t.Errorf("a list passed as a plain token: %s", got)
 	}
 }
 
@@ -723,6 +727,7 @@ func TestServer_DefaultAgentIsOneItCanLend(t *testing.T) {
 
 // A renewal ends the earlier lease, whatever agents it was for.
 func TestInstallLease_RenewalForAnotherAgentEndsTheEarlierLogin(t *testing.T) {
+	mockKeychain(t, "")
 	mgr, profilesDir := setupTestLeaseManager(t)
 	name, err := installTestLease(mgr, "alice", "work", leaseWith("ls-1", "claude", nil, lentFiles()))
 	if err != nil {

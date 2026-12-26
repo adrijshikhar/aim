@@ -57,6 +57,14 @@ type peerFile string
 
 func (f peerFile) GetPeers() []PeerInfo { return readPeers(string(f)) }
 
+type peerList []PeerInfo
+
+func (l peerList) GetPeers() []PeerInfo { return l }
+
+// PeersNow returns the peers of source as they are now. A client that polls for a lease needs them unchanged: the
+// request ID is enough to collect the credentials, and a changed entry would send it to another machine.
+func PeersNow(source PeerSource) PeerSource { return peerList(source.GetPeers()) }
+
 // pinnedPeer finds the peer that target names and that has a pinned key.
 func pinnedPeer(source PeerSource, target string) (PeerInfo, error) {
 	name := peerName(target)

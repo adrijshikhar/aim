@@ -294,7 +294,8 @@ func executeRunWithOptions(ctx context.Context, reg *agents.Registry, pm *profil
 			})
 			checkCancel()
 			if checkErr == nil && st != nil && (st.Revoked || !st.Active) {
-				_ = mgr.RevokeLease(profileName)
+				// Only the lease that was asked about: another command can have renewed it meanwhile.
+				_ = mgr.RecordLeaseHeartbeat(profileName, meta.LeaseID, false)
 				fmt.Fprintf(os.Stderr, "Error: Leased profile %q has been revoked by host %s.\n", profileName, hostPart)
 				return 1
 			}

@@ -27,9 +27,9 @@ func peerMatchesIdentifier(p PeerInfo, identifier string) bool {
 	if identifier == "" {
 		return false
 	}
-	if net.ParseIP(identifier) != nil {
+	if ip := stripPortAndZone(identifier); net.ParseIP(ip) != nil {
 		// A peer chooses its own ID and host name, and could choose the address of another machine.
-		return p.VPNIP == identifier
+		return p.VPNIP == identifier || p.VPNIP == ip
 	}
 	if p.ID == identifier || p.VPNIP == identifier || strings.EqualFold(p.HostName, identifier) {
 		return true
@@ -143,7 +143,8 @@ func (m *LeaseManager) verifyLender(sourcePeer, profileName, borrowerID string, 
 // verifySignature checks that lender signed the lease that was asked for.
 func verifySignature(lender PeerInfo, sourcePeer, profileName, borrowerID string, resp *LeaseResponse) error {
 	if lender.ID != "" && resp.LenderNodeID != "" && lender.ID != resp.LenderNodeID {
-		return fmt.Errorf("security violation: lease response lender_node_id %q does not match pinned peer %q (%q)", resp.LenderNodeID, sourcePeer, lender.ID)
+		return fmt.Errorf("security violation: lease response lender_node_id %q does not match pinned peer %q (%q); "+
+			"if your teammate renamed their machine, run 'aim share peer add %s' again", resp.LenderNodeID, sourcePeer, lender.ID, ShellWord(sourcePeer))
 	}
 	if resp.Signature == "" {
 		return fmt.Errorf("lease rejected: lender %q provided no signature", sourcePeer)
@@ -224,8 +225,12 @@ func (m *LeaseManager) InstallLease(sourcePeer, profileName string, resp *LeaseR
 				return "", fmt.Errorf("illegal relative path in payload: %s", relPath)
 			}
 			slashRel := filepath.ToSlash(cleanRel)
-			if _, known := payloadRules[slashRel]; !known {
+			rule, known := payloadRules[slashRel]
+			if !known {
 				return "", fmt.Errorf("disallowed credential path in payload: %s", relPath)
+			}
+			if resp.Agent != "" && resp.Agent != "all" && rule.agent != resp.Agent {
+				continue // a login that the lease is not for
 			}
 
 			fullPath := filepath.Join(cleanTargetDir, cleanRel)
@@ -261,11 +266,11 @@ func (m *LeaseManager) InstallLease(sourcePeer, profileName string, resp *LeaseR
 		return "", err
 	}
 	signedIn := DetectAgentsInFiles(kept)
-	if len(signedIn) == 0 {
-		return "", fmt.Errorf("lease rejected: lender %q sent no login that an agent could use", sourcePeer)
-	}
 	if resp.Agent != "" && resp.Agent != "all" && !slices.Contains(signedIn, resp.Agent) {
 		return "", fmt.Errorf("lease rejected: lender %q sent no login for %s", sourcePeer, resp.Agent)
+	}
+	if len(signedIn) == 0 {
+		return "", fmt.Errorf("lease rejected: lender %q sent no login that an agent could use", sourcePeer)
 	}
 
 	meta := LeaseMeta{
@@ -411,11 +416,10 @@ func (m *LeaseManager) InstallLease(sourcePeer, profileName string, resp *LeaseR
 			}
 		}
 		if previous != nil {
+			// Also for an agent of the new lease: the item would bring back the earlier account.
 			for _, agent := range append(slices.Clone(previous.Agents), previous.Agent) {
-				if !slices.Contains(signedIn, agent) {
-					if err := profile.PurgeProfileKeychain(agent, cleanTargetDir); err != nil {
-						logger.Warn("[share] the earlier %s login of %q is still in the keychain: %v", agent, localProfileName, err)
-					}
+				if err := profile.PurgeProfileKeychain(agent, cleanTargetDir); err != nil {
+					logger.Warn("[share] the earlier %s login of %q is still in the keychain: %v", agent, localProfileName, err)
 				}
 			}
 		}

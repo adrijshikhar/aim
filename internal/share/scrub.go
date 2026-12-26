@@ -167,7 +167,8 @@ func (zeros) Read(p []byte) (int, error) {
 // zeroFile overwrites the file that before describes, and no other that has taken its name since. A file with a second
 // name elsewhere is left as it is: that name can be the borrower's own login.
 func zeroFile(dir *os.Root, name string, before fs.FileInfo) error {
-	f, err := dir.OpenFile(name, os.O_WRONLY, 0)
+	// Without O_NONBLOCK the call would wait for a reader if a named pipe has taken the name.
+	f, err := dir.OpenFile(name, os.O_WRONLY|syscall.O_NONBLOCK, 0)
 	if err != nil {
 		return err
 	}

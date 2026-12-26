@@ -129,8 +129,12 @@ func (d *DiscoveryService) PingPeerWithURL(ctx context.Context, rawURL string) (
 	}
 	// Whoever names a key that is saved already could change what is shown for that peer, so it has to prove the key.
 	if d.store != nil && len(peer.PublicKey) > 0 && slices.ContainsFunc(d.store.GetPeers(), func(p PeerInfo) bool { return peer.PublicKey.Equal(p.PublicKey) }) {
+		proved := peer.PublicKey
 		if peer, err = d.pingSaved(ctx, *peer, rawURL); err != nil {
 			return nil, err
+		}
+		if !proved.Equal(peer.PublicKey) {
+			return nil, fmt.Errorf("the machine at %s names another identity key than the one it holds, so nothing was saved", rawURL)
 		}
 	}
 	if d.store != nil {

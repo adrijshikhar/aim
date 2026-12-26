@@ -52,6 +52,7 @@ func setupTestLeaseManager(t *testing.T) (*LeaseManager, string) {
 	t.Helper()
 	tempHome := t.TempDir()
 	t.Setenv("AIM_HOME", tempHome)
+	t.Setenv("AIM_MOCK_KEYCHAIN", "1")
 	profilesDir := filepath.Join(tempHome, "profiles")
 	if err := os.MkdirAll(profilesDir, 0700); err != nil {
 		t.Fatalf("failed to create temp profiles dir: %v", err)
@@ -407,7 +408,7 @@ func TestLeaseManagerRenewalAtomicRollbackOnFailure(t *testing.T) {
 		Status:      "approved",
 		LeaseID:     "ls_failed_renewal",
 		ProfileName: "work",
-		Agent:       "claude",
+		Agent:       "all",
 		ExpiresAt:   time.Now().Add(10 * time.Hour),
 		Payload: &SharePayload{
 			Files: map[string]string{

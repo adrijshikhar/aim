@@ -118,8 +118,19 @@ func newShareEnableCmd(pm *profile.ProfileManager) *cobra.Command {
 				fmt.Fprintf(cmd.OutOrStdout(), "%s Global sharing mode set to 'request' (required to share profiles)\n",
 					lipgloss.NewStyle().Foreground(tui.StatusGreen).Render("✔"))
 			}
-			if err := store.EnableProfile(profName, agent, autoApprove, ttl); err != nil {
+			enable := store.EnableProfile
+			if cmd.Flags().Changed("agent") {
+				enable = store.EnableProfileFor
+			}
+			if err := enable(profName, agent, autoApprove, ttl); err != nil {
 				return err
+			}
+			for _, p := range store.GetAllSharedProfiles() {
+				if p.Name == profName && len(p.Agents) == 0 {
+					agent = "all, " + p.Agent + " by default"
+				} else if p.Name == profName {
+					agent = strings.Join(p.Agents, ",") + " only"
+				}
 			}
 			fmt.Fprintf(cmd.OutOrStdout(), "%s Profile %s is now shared (agent=%s, auto_approve=%v, ttl=%s)\n",
 				lipgloss.NewStyle().Foreground(tui.StatusGreen).Render("✔"),
@@ -128,7 +139,7 @@ func newShareEnableCmd(pm *profile.ProfileManager) *cobra.Command {
 			return nil
 		},
 	}
-	cmd.Flags().StringVarP(&agent, "agent", "a", "claude", "Agent type (claude, codex, gemini, agy)")
+	cmd.Flags().StringVarP(&agent, "agent", "a", "claude", "Share this agent alone (claude, codex, gemini, agy), or all; without the flag, every agent the profile is signed in to")
 	cmd.Flags().BoolVar(&autoApprove, "auto-approve", false, "Automatically approve lease requests")
 	cmd.Flags().BoolVar(&autoApprove, "auto", false, "Alias for --auto-approve")
 	cmd.Flags().StringVar(&ttlStr, "ttl", "4h", "Maximum lease duration")
@@ -235,7 +246,7 @@ func newShareRequestCmd(pm *profile.ProfileManager) *cobra.Command {
 
 			store := share.NewStore(shareBaseDir(pm))
 			defer func() { _ = store.Close() }()
-			client := share.NewClient(4319, store)
+			client := share.NewClient(4319, share.PeersNow(store))
 			resp, targetHost, err := share.AskPeer(cmd.Context(), store, peer, 5*time.Second, func(ctx context.Context, address string) (*share.LeaseResponse, error) {
 				return client.RequestLease(ctx, address, profileName, agent, hours)
 			})
@@ -363,10 +374,10 @@ func newShareRenewCmd(pm *profile.ProfileManager) *cobra.Command {
 			defer func() {
 				_ = store.Close()
 			}()
-			client := share.NewClient(4319, store)
+			client := share.NewClient(4319, share.PeersNow(store))
 			// The renewal asks for the agent that was lent, so that no other login comes in its place.
 			lease := cmp.Or(meta, &share.LeaseMeta{SourcePeer: peer, SourceProfile: profileName})
-			agent := cmp.Or(lease.Agent, "all")
+			agent := cmp.Or(lease.Agent, lease.RunAgent(), "all")
 			resp, targetHost, err := share.AskLender(cmd.Context(), store, lease, 5*time.Second, func(ctx context.Context, address string) (*share.LeaseResponse, error) {
 				return client.RequestLease(ctx, address, profileName, agent, hours)
 			})
@@ -471,8 +482,8 @@ func printOwnFingerprint(out io.Writer, aimDir string) {
 
 func printPeerFingerprint(out io.Writer, name string, key ed25519.PublicKey) {
 	if share.KeyFingerprint(key) == "" {
-		_, _ = fmt.Fprintf(out, "%s This peer sent no identity key, so you cannot borrow from it until it updates aim.\n",
-			lipgloss.NewStyle().Foreground(tui.StatusYellow).Render("!"))
+		_, _ = fmt.Fprintf(out, "%s This peer sent no identity key, so you cannot borrow from it. Once your teammate has updated aim, run 'aim share peer add %s' again.\n",
+			lipgloss.NewStyle().Foreground(tui.StatusYellow).Render("!"), share.ShellWord(name))
 		return
 	}
 	printKeyFingerprint(out, "Peer key fingerprint:", key)

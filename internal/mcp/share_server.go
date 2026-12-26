@@ -52,7 +52,7 @@ func (s *ShareMCPServer) getClient() *share.Client {
 	if s.client != nil {
 		return s.client
 	}
-	return share.NewClient(4319, share.PeersIn(s.getAimDir()))
+	return share.NewClient(4319, share.PeersNow(share.PeersIn(s.getAimDir())))
 }
 
 func (s *ShareMCPServer) getProfileName() string {
