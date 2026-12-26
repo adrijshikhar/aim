@@ -776,6 +776,9 @@ func (m *LeaseManager) NotifyHostLeaseReleased(sourcePeer, leaseID string) {
 func (m *LeaseManager) CleanExpiredLeases() (int, error) {
 	entries, err := os.ReadDir(m.profilesDir)
 	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return 0, nil
+		}
 		return 0, err
 	}
 	cleaned := 0

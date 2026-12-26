@@ -1,8 +1,15 @@
 package web
 
 import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"net/url"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/aim-cli/aim/internal/share"
 )
@@ -91,5 +98,166 @@ func TestExtractPeerHost_RejectsMaliciousAndInvalidHosts(t *testing.T) {
 	}
 	if got, ok := extractPeerHost("bobs-mac.local:4319"); !ok || got != "bobs-mac.local" {
 		t.Fatalf("expected bobs-mac.local, got (%q, %v)", got, ok)
+	}
+}
+
+func newTestShareWebServer(t *testing.T) (*Server, *share.ShareStore) {
+	t.Helper()
+	aimDir := t.TempDir()
+	t.Setenv("AIM_HOME", aimDir)
+	t.Setenv("AIM_REAL_HOME", aimDir)
+	t.Setenv("HOME", aimDir)
+
+	store := share.NewStore(aimDir)
+	t.Cleanup(func() { _ = store.Close() })
+	srv := NewServer(nil, nil, nil, 0, false)
+	srv.SetShareStore(store)
+	return srv, store
+}
+
+func TestHandleShare_ModeTogglePeersAudit(t *testing.T) {
+	srv, store := newTestShareWebServer(t)
+
+	// Method not allowed on GET /mode
+	w := httptest.NewRecorder()
+	srv.handleSetGlobalMode(w, httptest.NewRequestWithContext(context.Background(), http.MethodGet, "/api/share/mode", nil))
+	if w.Code != http.StatusMethodNotAllowed {
+		t.Fatalf("GET mode: got %d, want 405", w.Code)
+	}
+
+	// Empty mode -> 400
+	w = httptest.NewRecorder()
+	srv.handleSetGlobalMode(w, httptest.NewRequestWithContext(context.Background(), http.MethodPost, "/api/share/mode", strings.NewReader(`{}`)))
+	if w.Code != http.StatusBadRequest {
+		t.Fatalf("empty mode: got %d, want 400", w.Code)
+	}
+
+	// Valid mode -> 200
+	w = httptest.NewRecorder()
+	srv.handleSetGlobalMode(w, httptest.NewRequestWithContext(context.Background(), http.MethodPost, "/api/share/mode", strings.NewReader(`{"mode":"auto"}`)))
+	if w.Code != http.StatusOK || store.GetGlobalMode() != "auto" {
+		t.Fatalf("set mode auto: code=%d mode=%q body=%s", w.Code, store.GetGlobalMode(), w.Body.String())
+	}
+
+	// Toggle share ON then OFF
+	w = httptest.NewRecorder()
+	srv.handleToggleShare(w, httptest.NewRequestWithContext(context.Background(), http.MethodPost, "/api/share/toggle", strings.NewReader(`{"name":"work","agent":"codex","auto_approve":true,"ttl":"2h","enabled":true}`)))
+	if w.Code != http.StatusOK {
+		t.Fatalf("toggle on: code=%d body=%s", w.Code, w.Body.String())
+	}
+	w = httptest.NewRecorder()
+	srv.handleToggleShare(w, httptest.NewRequestWithContext(context.Background(), http.MethodPost, "/api/share/toggle", strings.NewReader(`{"name":"work","enabled":false}`)))
+	if w.Code != http.StatusOK {
+		t.Fatalf("toggle off: code=%d body=%s", w.Code, w.Body.String())
+	}
+
+	// Peers GET & AddPeer validation
+	if err := store.SavePeer(share.PeerInfo{ID: "p1", HostName: "alice.local", VPNIP: "10.8.0.2"}); err != nil {
+		t.Fatal(err)
+	}
+	w = httptest.NewRecorder()
+	srv.handleGetSharePeers(w, httptest.NewRequestWithContext(context.Background(), http.MethodGet, "/api/share/peers", nil))
+	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), "alice.local") {
+		t.Fatalf("get peers: code=%d body=%s", w.Code, w.Body.String())
+	}
+	w = httptest.NewRecorder()
+	srv.handleAddSharePeer(w, httptest.NewRequestWithContext(context.Background(), http.MethodPost, "/api/share/peers", strings.NewReader(`{}`)))
+	if w.Code != http.StatusBadRequest {
+		t.Fatalf("add peer empty host: got %d, want 400", w.Code)
+	}
+
+	// Audit logs contain our actions
+	w = httptest.NewRecorder()
+	srv.handleGetShareAudit(w, httptest.NewRequestWithContext(context.Background(), http.MethodGet, "/api/share/audit", nil))
+	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), "GLOBAL_MODE_CHANGED") {
+		t.Fatalf("get audit: code=%d body=%s", w.Code, w.Body.String())
+	}
+}
+
+func TestHandleShare_ReleaseCleanRevokeAndSchedules(t *testing.T) {
+	srv, store := newTestShareWebServer(t)
+
+	// Release validation
+	w := httptest.NewRecorder()
+	srv.handleReleaseShareLease(w, httptest.NewRequestWithContext(context.Background(), http.MethodPost, "/api/share/release", strings.NewReader(`{}`)))
+	if w.Code != http.StatusBadRequest {
+		t.Fatalf("release empty profile: got %d, want 400", w.Code)
+	}
+	w = httptest.NewRecorder()
+	srv.handleReleaseShareLease(w, httptest.NewRequestWithContext(context.Background(), http.MethodPost, "/api/share/release", strings.NewReader(`{"profile":"../escape"}`)))
+	if w.Code != http.StatusBadRequest {
+		t.Fatalf("release traversal profile: got %d, want 400", w.Code)
+	}
+
+	// Clean expired leases
+	w = httptest.NewRecorder()
+	srv.handleCleanExpiredShareLeases(w, httptest.NewRequestWithContext(context.Background(), http.MethodGet, "/api/share/clean", nil))
+	if w.Code != http.StatusMethodNotAllowed {
+		t.Fatalf("GET clean: got %d, want 405", w.Code)
+	}
+	w = httptest.NewRecorder()
+	srv.handleCleanExpiredShareLeases(w, httptest.NewRequestWithContext(context.Background(), http.MethodPost, "/api/share/clean", nil))
+	if w.Code != http.StatusOK {
+		t.Fatalf("POST clean: got %d body=%s", w.Code, w.Body.String())
+	}
+
+	// Revoke lease
+	if err := store.SaveGrantedLease(share.GrantedLease{
+		LeaseID:     "ls_web_rev",
+		ProfileName: "work",
+		Agent:       "codex",
+		ExpiresAt:   time.Now().Add(time.Hour),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	w = httptest.NewRecorder()
+	srv.handleRevokeShareLease(w, httptest.NewRequestWithContext(context.Background(), http.MethodGet, "/api/share/revoke", nil))
+	if w.Code != http.StatusMethodNotAllowed {
+		t.Fatalf("GET revoke: got %d, want 405", w.Code)
+	}
+	w = httptest.NewRecorder()
+	srv.handleRevokeShareLease(w, httptest.NewRequestWithContext(context.Background(), http.MethodPost, "/api/share/revoke", strings.NewReader(`{}`)))
+	if w.Code != http.StatusBadRequest {
+		t.Fatalf("empty lease_id revoke: got %d, want 400", w.Code)
+	}
+	w = httptest.NewRecorder()
+	srv.handleRevokeShareLease(w, httptest.NewRequestWithContext(context.Background(), http.MethodPost, "/api/share/revoke", strings.NewReader(`{"lease_id":"ls_web_rev"}`)))
+	if w.Code != http.StatusOK {
+		t.Fatalf("valid revoke: got %d body=%s", w.Code, w.Body.String())
+	}
+
+	// Schedules CRUD + validation
+	w = httptest.NewRecorder()
+	srv.handleSaveSchedule(w, httptest.NewRequestWithContext(context.Background(), http.MethodPost, "/api/share/schedules", strings.NewReader(`{"scope":"../bad"}`)))
+	if w.Code != http.StatusBadRequest {
+		t.Fatalf("invalid schedule scope: got %d, want 400", w.Code)
+	}
+	saveBody, _ := json.Marshal(share.SchedulePolicy{
+		ID:        "sch_test_1",
+		Scope:     "work",
+		Mode:      "auto",
+		StartTime: "09:00",
+		EndTime:   "17:00",
+		Enabled:   true,
+	})
+	w = httptest.NewRecorder()
+	srv.handleSaveSchedule(w, httptest.NewRequestWithContext(context.Background(), http.MethodPost, "/api/share/schedules", bytes.NewReader(saveBody)))
+	if w.Code != http.StatusOK {
+		t.Fatalf("save schedule: got %d body=%s", w.Code, w.Body.String())
+	}
+	w = httptest.NewRecorder()
+	srv.handleGetSchedules(w, httptest.NewRequestWithContext(context.Background(), http.MethodGet, "/api/share/schedules", nil))
+	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), "sch_test_1") {
+		t.Fatalf("get schedules: got %d body=%s", w.Code, w.Body.String())
+	}
+	w = httptest.NewRecorder()
+	srv.handleDeleteSchedule(w, httptest.NewRequestWithContext(context.Background(), http.MethodPost, "/api/share/schedules/delete", strings.NewReader(`{}`)))
+	if w.Code != http.StatusBadRequest {
+		t.Fatalf("delete empty id: got %d, want 400", w.Code)
+	}
+	w = httptest.NewRecorder()
+	srv.handleDeleteSchedule(w, httptest.NewRequestWithContext(context.Background(), http.MethodPost, "/api/share/schedules/delete", strings.NewReader(`{"id":"sch_test_1"}`)))
+	if w.Code != http.StatusOK {
+		t.Fatalf("delete schedule: got %d body=%s", w.Code, w.Body.String())
 	}
 }
