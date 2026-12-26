@@ -3,6 +3,7 @@ package updater
 import (
 	"context"
 	"encoding/json"
+	"io"
 	"net/http"
 	"os"
 	"strconv"
@@ -87,7 +88,7 @@ func (c *Checker) Check(ctx context.Context, currentVersion, cacheDir string, fo
 		TagName string `json:"tag_name"`
 		HTMLURL string `json:"html_url"`
 	}
-	if err := json.NewDecoder(resp.Body).Decode(&ghRelease); err != nil {
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&ghRelease); err != nil {
 		return &UpdateInfo{CurrentVersion: currentVersion, UpdateAvailable: false}, nil
 	}
 

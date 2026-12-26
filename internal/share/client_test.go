@@ -209,3 +209,49 @@ func TestClient_NetworkFailureModes(t *testing.T) {
 		})
 	}
 }
+
+func TestClient_EscapesQueryParams(t *testing.T) {
+	var gotRawQuery string
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotRawQuery = r.URL.RawQuery
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"status":"pending"}`))
+	}))
+	defer ts.Close()
+
+	c := NewClient(4319)
+	c.SetBaseURLOverride(ts.URL)
+
+	if _, err := c.PollLease(context.Background(), ts.URL, "req_1&evil=2"); err != nil {
+		t.Fatalf("PollLease failed: %v", err)
+	}
+	if !strings.Contains(gotRawQuery, "request_id=req_1%26evil%3D2") {
+		t.Errorf("PollLease did not escape request_id: raw query = %q", gotRawQuery)
+	}
+
+	if _, err := c.CheckLeaseStatus(context.Background(), ts.URL, "ls_1&admin=true"); err != nil {
+		t.Fatalf("CheckLeaseStatus failed: %v", err)
+	}
+	if !strings.Contains(gotRawQuery, "lease_id=ls_1%26admin%3Dtrue") {
+		t.Errorf("CheckLeaseStatus did not escape lease_id: raw query = %q", gotRawQuery)
+	}
+}
+
+func TestClient_CancelLeaseRequest_LimitsErrorBody(t *testing.T) {
+	bigBody := strings.Repeat("x", 4096)
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, bigBody, http.StatusBadRequest)
+	}))
+	defer ts.Close()
+
+	c := NewClient(4319)
+	c.SetBaseURLOverride(ts.URL)
+
+	err := c.CancelLeaseRequest(context.Background(), ts.URL, "req_big")
+	if err == nil {
+		t.Fatal("expected error, got nil")
+	}
+	if len(err.Error()) > 1200 {
+		t.Fatalf("expected error body to be bounded by LimitReader, got len=%d", len(err.Error()))
+	}
+}

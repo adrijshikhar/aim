@@ -832,6 +832,103 @@ func TestServer_HandlePing_DoesNotReflectHostHeader(t *testing.T) {
 	}
 }
 
+func TestServer_HandlePoll_EvictsRevokedApprovedResult(t *testing.T) {
+	store := NewStore(t.TempDir())
+	defer func() { _ = store.Close() }()
+	srv := NewServer(store, t.TempDir(), "lender-1", 0)
+
+	const reqID = "req_evict_1"
+	const leaseID = "ls_evict_1"
+	if err := store.SaveGrantedLease(GrantedLease{
+		LeaseID:     leaseID,
+		ProfileName: "work",
+		Agent:       "codex",
+		ExpiresAt:   time.Now().Add(time.Hour),
+		Revoked:     true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	srv.approvedResults[reqID] = &LeaseResponse{
+		Status:    "approved",
+		LeaseID:   leaseID,
+		ExpiresAt: time.Now().Add(time.Hour),
+		Payload:   &SharePayload{Files: map[string]string{".codex/auth.json": "c2VjcmV0"}},
+	}
+
+	req := httptest.NewRequestWithContext(context.Background(), http.MethodGet, "/api/share/poll?request_id="+reqID, nil)
+	req.RemoteAddr = "127.0.0.1:50001"
+	w := httptest.NewRecorder()
+	srv.handlePoll(w, req)
+
+	if w.Code != http.StatusGone {
+		t.Fatalf("expected 410 Gone, got %d", w.Code)
+	}
+	srv.pendingMu.Lock()
+	_, stillPresent := srv.approvedResults[reqID]
+	srv.pendingMu.Unlock()
+	if stillPresent {
+		t.Fatalf("expected revoked approvedResult %q to be evicted from memory", reqID)
+	}
+}
+
+func TestServer_ApproveRequest_FailsWhenApprovedCredentialsMissing(t *testing.T) {
+	aimDir := t.TempDir()
+	store := NewStore(aimDir)
+	defer func() { _ = store.Close() }()
+	profilesDir := filepath.Join(aimDir, "profiles")
+
+	const reqID = "req_missing_creds"
+	const leaseID = "ls_missing_creds"
+	if err := store.SaveShareRequest(ShareRequestRecord{
+		ID:          reqID,
+		Direction:   "incoming",
+		PeerID:      "borrower-1",
+		ProfileName: "deleted-prof",
+		Agent:       "codex",
+		Status:      "approved",
+		LeaseID:     leaseID,
+		ExpiresAt:   time.Now().Add(time.Hour),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.SaveGrantedLease(GrantedLease{
+		LeaseID:     leaseID,
+		ProfileName: "deleted-prof",
+		Agent:       "codex",
+		ExpiresAt:   time.Now().Add(time.Hour),
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	srv := NewServer(store, profilesDir, "lender-1", 0)
+	if _, err := srv.ApproveRequest(reqID); err == nil {
+		t.Fatalf("expected ApproveRequest to return error when credentials cannot be packaged")
+	}
+}
+
+func TestServer_SetKeypair_ConcurrentAccess(t *testing.T) {
+	store := NewStore(t.TempDir())
+	defer func() { _ = store.Close() }()
+	srv := NewServer(store, t.TempDir(), "node-1", 0)
+	pub, priv, err := EnsureNodeKeypair(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for range 200 {
+			srv.SetKeypair(pub, priv)
+		}
+	}()
+	for range 200 {
+		_ = srv.PublicKey()
+		_ = srv.PrivateKey()
+	}
+	<-done
+}
+
 func TestServer_HandleNotifyRelease_RejectsSpoofedCallerAndUnknownLease(t *testing.T) {
 	store := NewStore(t.TempDir())
 	defer func() { _ = store.Close() }()

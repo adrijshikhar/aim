@@ -82,14 +82,20 @@ func NewServer(store *ShareStore, profilesDir string, nodeID string, port int) *
 }
 
 func (s *Server) PublicKey() ed25519.PublicKey {
+	s.srvMu.Lock()
+	defer s.srvMu.Unlock()
 	return s.pubKey
 }
 
 func (s *Server) PrivateKey() ed25519.PrivateKey {
+	s.srvMu.Lock()
+	defer s.srvMu.Unlock()
 	return s.privKey
 }
 
 func (s *Server) SetKeypair(pub ed25519.PublicKey, priv ed25519.PrivateKey) {
+	s.srvMu.Lock()
+	defer s.srvMu.Unlock()
 	s.pubKey = pub
 	s.privKey = priv
 }
@@ -313,7 +319,7 @@ func (s *Server) handlePing(w http.ResponseWriter, r *http.Request) {
 		VPNIP:          s.resolveAdvertisedVPNIP(r),
 		Profiles:       names,
 		SharedProfiles: profiles,
-		PublicKey:      s.pubKey,
+		PublicKey:      s.PublicKey(),
 	}
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(resp)
@@ -481,8 +487,8 @@ func (s *Server) handleRequest(w http.ResponseWriter, r *http.Request) {
 		}
 		expiresAtStr := expiresAt.UTC().Format(time.RFC3339)
 		sig := ""
-		if len(s.privKey) > 0 {
-			sig = SignLease(s.privKey, leaseID, lenderID, borrowerID, matched.Name, effectiveAgent, expiresAtStr)
+		if priv := s.PrivateKey(); len(priv) > 0 {
+			sig = SignLease(priv, leaseID, lenderID, borrowerID, matched.Name, effectiveAgent, expiresAtStr)
 		}
 
 		resp := LeaseResponse{
@@ -621,6 +627,9 @@ func (s *Server) handlePoll(w http.ResponseWriter, r *http.Request) {
 		leases := s.store.GetGrantedLeases()
 		for _, gl := range leases {
 			if gl.LeaseID == resp.LeaseID && gl.Revoked {
+				s.pendingMu.Lock()
+				delete(s.approvedResults, reqID)
+				s.pendingMu.Unlock()
 				http.Error(w, "lease was revoked", http.StatusGone)
 				return
 			}
@@ -1153,7 +1162,10 @@ func (s *Server) ApproveRequest(reqID string) (*LeaseResponse, error) {
 			leases := s.store.GetGrantedLeases()
 			for _, gl := range leases {
 				if gl.LeaseID == rec.LeaseID {
-					payload, _ := s.packageCredentials(gl.ProfileName, gl.Agent)
+					payload, err := s.packageCredentials(gl.ProfileName, gl.Agent)
+					if err != nil {
+						return nil, fmt.Errorf("failed to read credentials for approved lease %s: %w", gl.LeaseID, err)
+					}
 					return &LeaseResponse{
 						Status:       "approved",
 						LeaseID:      gl.LeaseID,
@@ -1213,8 +1225,8 @@ func (s *Server) ApproveRequest(reqID string) (*LeaseResponse, error) {
 	}
 	expiresAtStr := expiresAt.UTC().Format(time.RFC3339)
 	sig := ""
-	if len(s.privKey) > 0 {
-		sig = SignLease(s.privKey, leaseID, lenderID, requesterID, profileName, agent, expiresAtStr)
+	if priv := s.PrivateKey(); len(priv) > 0 {
+		sig = SignLease(priv, leaseID, lenderID, requesterID, profileName, agent, expiresAtStr)
 	}
 
 	resp := &LeaseResponse{

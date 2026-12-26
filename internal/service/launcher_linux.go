@@ -35,7 +35,12 @@ func NewLinuxLauncher(
 	}
 	if startCmd == nil {
 		startCmd = func(ctx context.Context, name string, args ...string) error {
-			cmd := exec.CommandContext(ctx, name, args...)
+			if ctx != nil {
+				if err := ctx.Err(); err != nil {
+					return err
+				}
+			}
+			cmd := exec.Command(name, args...) //nolint:noctx // detached GUI terminal outlives the short launch timeout context
 			cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 			if err := cmd.Start(); err != nil {
 				return err

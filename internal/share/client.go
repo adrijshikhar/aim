@@ -8,6 +8,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"strconv"
 	"strings"
@@ -100,7 +101,7 @@ func (c *Client) RequestLease(ctx context.Context, peerIP, profile, agent string
 func (c *Client) PollLease(ctx context.Context, peerIP, requestID string) (*LeaseResponse, error) {
 	baseURL := c.resolveBaseURL(peerIP)
 
-	reqURL := fmt.Sprintf("%s/api/share/poll?request_id=%s", baseURL, requestID)
+	reqURL := fmt.Sprintf("%s/api/share/poll?request_id=%s", baseURL, url.QueryEscape(requestID))
 	req, err := http.NewRequestWithContext(ctx, "GET", reqURL, nil)
 	if err != nil {
 		return nil, err
@@ -148,7 +149,7 @@ func (c *Client) CancelLeaseRequest(ctx context.Context, peerIP, requestID strin
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		body, _ := io.ReadAll(resp.Body)
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 1024))
 		return fmt.Errorf("remote host returned %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
 	}
 	return nil
@@ -164,7 +165,7 @@ type LeaseStatusResponse struct {
 func (c *Client) CheckLeaseStatus(ctx context.Context, peerIP, leaseID string) (*LeaseStatusResponse, error) {
 	baseURL := c.resolveBaseURL(peerIP)
 
-	reqURL := fmt.Sprintf("%s/api/share/lease/status?lease_id=%s", baseURL, leaseID)
+	reqURL := fmt.Sprintf("%s/api/share/lease/status?lease_id=%s", baseURL, url.QueryEscape(leaseID))
 	req, err := http.NewRequestWithContext(ctx, "GET", reqURL, nil)
 	if err != nil {
 		return nil, err
