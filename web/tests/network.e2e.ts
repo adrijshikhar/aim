@@ -33,8 +33,8 @@ test('p2p network sharing view renders header, global policy control, and tabs',
   await expect(requestsTab).toBeVisible();
   await expect(auditTab).toBeVisible();
 
-  // Teammates tab: displays discovered teammates or local node sharing policy card
-  await expect(screen.getByRole('heading', { name: /Discovered Teammates/i })).toBeVisible();
+  // Teammates tab: displays the saved teammates or local node sharing policy card
+  await expect(screen.getByRole('heading', { name: /Your Teammates/i })).toBeVisible();
 
   // Navigate to My Sharing tab
   const sharingTab = screen.getByRole('tab', { name: /My Sharing/i });
@@ -48,11 +48,11 @@ test('p2p network sharing view renders header, global policy control, and tabs',
 
   // Navigate to Audit Log tab
   await auditTab.tap();
-  await expect(screen.getByText(/Tamper-evident mesh audit trail/i)).toBeVisible();
+  await expect(screen.getByText(/Sharing events on this machine/i)).toBeVisible();
 
   // Return to Teammates tab
   await teammatesTab.tap();
-  await expect(screen.getByRole('heading', { name: /Discovered Teammates/i })).toBeVisible();
+  await expect(screen.getByRole('heading', { name: /Your Teammates/i })).toBeVisible();
 });
 
 test('p2p global policy toggle switches mode', async ({ app, screen }) => {
