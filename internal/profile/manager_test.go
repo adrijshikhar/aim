@@ -438,6 +438,41 @@ func TestProfileManager_CloneProfile(t *testing.T) {
 	if err := pm.CloneProfile("ghost", "dst-ghost", "", cfg); err == nil {
 		t.Errorf("expected error cloning non-existent profile")
 	}
+}
+
+func TestProfileManager_CloneProfile_UnlinkedOnDiskCredentials(t *testing.T) {
+	tempDir := t.TempDir()
+	t.Setenv("AIM_HOME", tempDir)
+	pm := NewProfileManager(tempDir)
+	cfg := config.NewDefaultConfig()
+
+	srcDir, err := pm.EnsureProfile("src")
+	if err != nil {
+		t.Fatalf("EnsureProfile failed: %v", err)
+	}
+	cfg.AddProfileAgent("src", "agy")
+
+	// Add unlinked codex credentials on disk (not listed in cfg.Profiles["src"].Agents)
+	codexDir := filepath.Join(srcDir, ".codex")
+	if err := os.MkdirAll(codexDir, 0o700); err != nil {
+		t.Fatalf("MkdirAll failed: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(codexDir, "auth.json"), []byte(`{"token":"abc"}`), 0o600); err != nil {
+		t.Fatalf("WriteFile failed: %v", err)
+	}
+
+	// Should succeed because codex credentials exist on disk
+	if err := pm.CloneProfile("src", "dst-codex", "codex", cfg); err != nil {
+		t.Fatalf("CloneProfile with unlinked on-disk codex creds failed: %v", err)
+	}
+	if !cfg.HasAgent("dst-codex", "codex") {
+		t.Errorf("expected dst-codex to have codex agent in config")
+	}
+
+	// Should still fail for an agent that is neither in config nor on disk
+	if err := pm.CloneProfile("src", "dst-missing", "claude", cfg); err == nil {
+		t.Errorf("expected error cloning unassociated agent with no on-disk credentials")
+	}
 
 	// 7. Clone same source and destination returns error
 	if err := pm.CloneProfile("src-work", "src-work", "", cfg); err == nil {

@@ -660,7 +660,8 @@ func (m *ProfileManager) CloneProfile(sourceProfile, newProfile, agentName strin
 	}
 
 	if agentName != "" {
-		if !cfg.HasAgent(sourceProfile, agentName) {
+		inConfig := cfg.HasAgent(sourceProfile, agentName)
+		if !inConfig && !(srcDirExists && hasAgentCredentialsOnDisk(canonicalAuthAgent(agentName), srcDir)) {
 			return fmt.Errorf("agent %q is not associated with profile %q", agentName, sourceProfile)
 		}
 	}

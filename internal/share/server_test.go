@@ -711,6 +711,60 @@ func TestServer_HandleNotifyRevoke_FailClosedWithoutStoreOrKnownLease(t *testing
 	}
 }
 
+func TestServer_HandleRequest_RespectsRequestedAgent(t *testing.T) {
+	aimDir := t.TempDir()
+	store := NewStore(aimDir)
+	defer func() { _ = store.Close() }()
+
+	profilesDir := filepath.Join(aimDir, "profiles")
+	profDir := filepath.Join(profilesDir, "shared")
+	if err := os.MkdirAll(filepath.Join(profDir, ".claude"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(profDir, ".codex"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(profDir, ".claude", ".credentials.json"), []byte(`{"claude":true}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(profDir, ".codex", "auth.json"), []byte(`{"codex":true}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := store.SetGlobalMode("auto"); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.EnableProfile("shared", "all", true, 2*time.Hour); err != nil {
+		t.Fatal(err)
+	}
+
+	srv := NewServer(store, profilesDir, "host-node", 0)
+	body := `{"requester_id":"borrower","profile_name":"shared","agent":"codex","requested_hours":2}`
+	req := httptest.NewRequestWithContext(context.Background(), http.MethodPost, "/api/share/request", strings.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+	req.RemoteAddr = "127.0.0.1:50000"
+	w := httptest.NewRecorder()
+
+	srv.handleRequest(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("expected 200 OK, got %d: %s", w.Code, w.Body.String())
+	}
+
+	var resp LeaseResponse
+	if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("unmarshal response: %v", err)
+	}
+	if resp.Agent != "codex" {
+		t.Fatalf("expected resp.Agent='codex', got %q", resp.Agent)
+	}
+	if resp.Payload == nil || resp.Payload.Files[".codex/auth.json"] == "" {
+		t.Fatalf("expected .codex/auth.json in payload, got %+v", resp.Payload)
+	}
+	if _, hasClaude := resp.Payload.Files[".claude/.credentials.json"]; hasClaude {
+		t.Fatalf("expected claude credentials NOT to be packaged for codex-only request")
+	}
+}
+
 func TestServer_ApproveRequest_AtomicGrantRollback(t *testing.T) {
 	aimDir := t.TempDir()
 	store := NewStore(aimDir)
