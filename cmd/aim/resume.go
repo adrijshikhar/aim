@@ -206,6 +206,11 @@ Flags:
 				}
 			}
 
+			if strings.Contains(profileName, ":") && pm != nil && !pm.ProfileExists(profileName) {
+				parts := strings.SplitN(profileName, ":", 2)
+				return fmt.Errorf("leased profile %q is not installed locally; request it first with: aim share request %s %s", profileName, parts[0], parts[1])
+			}
+
 			ok, err := confirmProfileExists(cmd, pm, profileName, fmt.Sprintf("resume %s", agentName), false)
 			if err != nil {
 				return err

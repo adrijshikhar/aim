@@ -17,7 +17,20 @@ import (
 
 	"github.com/aim-cli/aim/internal/config"
 	"github.com/aim-cli/aim/internal/merge"
+	"github.com/aim-cli/aim/internal/profile"
 )
+
+func peerMatchesIdentifier(p PeerInfo, identifier string) bool {
+	if identifier == "" {
+		return false
+	}
+	if p.ID == identifier || p.VPNIP == identifier || strings.EqualFold(p.HostName, identifier) {
+		return true
+	}
+	normID := strings.TrimSuffix(strings.TrimSuffix(strings.ToLower(identifier), ".local"), ".")
+	normHost := strings.TrimSuffix(strings.TrimSuffix(strings.ToLower(p.HostName), ".local"), ".")
+	return normID != "" && normHost != "" && normID == normHost
+}
 
 type LeaseMeta struct {
 	LeaseID        string    `json:"lease_id"`
@@ -197,9 +210,7 @@ func (m *LeaseManager) InstallLease(sourcePeer, profileName string, resp *LeaseR
 	var matchedPeer *PeerInfo
 	if store != nil {
 		for _, p := range store.GetPeers() {
-			if strings.EqualFold(p.HostName, sourcePeer) ||
-				p.ID == sourcePeer ||
-				p.VPNIP == sourcePeer {
+			if peerMatchesIdentifier(p, sourcePeer) {
 				cp := p
 				matchedPeer = &cp
 				if len(p.PublicKey) == ed25519.PublicKeySize {
@@ -544,6 +555,18 @@ func (m *LeaseManager) updateLeaseStatus(localProfileName, leaseID string, activ
 	writeErr := merge.AtomicWrite(metaFile, updated, 0o600)
 	if !active {
 		m.ScrubCredentials(cleanTargetDir)
+		seenAgents := make(map[string]bool)
+		purgeOnce := func(ag string) {
+			if ag == "" || seenAgents[ag] {
+				return
+			}
+			seenAgents[ag] = true
+			_ = profile.PurgeProfileKeychain(ag, cleanTargetDir)
+		}
+		purgeOnce(meta.Agent)
+		for _, ag := range meta.Agents {
+			purgeOnce(ag)
+		}
 	}
 	return writeErr
 }
@@ -675,7 +698,7 @@ func (m *LeaseManager) NotifyHostLeaseReleased(sourcePeer, leaseID string) {
 			defer func() { _ = store.Close() }()
 		}
 		for _, p := range store.GetPeers() {
-			if strings.EqualFold(p.HostName, sourcePeer) || p.ID == sourcePeer || p.VPNIP == sourcePeer {
+			if peerMatchesIdentifier(p, sourcePeer) {
 				if p.VPNIP != "" && p.VPNIP != sourcePeer {
 					targets = append(targets, p.VPNIP)
 				}

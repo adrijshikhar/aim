@@ -106,13 +106,21 @@ func (p *Provider) GetSession(ctx context.Context, idOrPrefix string, profileDir
 }
 
 func isValidProfileName(s string) bool {
-	if s == "" || len(s) > 64 {
+	if s == "" || len(s) > 128 {
 		return false
 	}
 	if s == "." || s == ".." {
 		return false
 	}
-	for _, r := range s {
+	colonCount := 0
+	for i, r := range s {
+		if r == ':' {
+			colonCount++
+			if colonCount > 1 || i == 0 || i == len(s)-1 {
+				return false
+			}
+			continue
+		}
 		if !((r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '_' || r == '-') {
 			return false
 		}

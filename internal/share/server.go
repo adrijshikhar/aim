@@ -445,8 +445,16 @@ func (s *Server) handleRequest(w http.ResponseWriter, r *http.Request) {
 	}
 	matched.AutoApprove = autoApprove
 
+	effectiveAgent := matched.Agent
+	if reqAgent := strings.TrimSpace(req.Agent); reqAgent != "" && reqAgent != "all" {
+		effectiveAgent = reqAgent
+	}
 	if matched.AutoApprove {
-		payload, err := s.packageCredentials(matched.Name, matched.Agent)
+		payload, err := s.packageCredentials(matched.Name, effectiveAgent)
+		if err != nil && effectiveAgent != matched.Agent {
+			effectiveAgent = matched.Agent
+			payload, err = s.packageCredentials(matched.Name, effectiveAgent)
+		}
 		if err != nil {
 			http.Error(w, "failed to read credentials: "+err.Error(), http.StatusInternalServerError)
 			return
@@ -474,14 +482,14 @@ func (s *Server) handleRequest(w http.ResponseWriter, r *http.Request) {
 		expiresAtStr := expiresAt.UTC().Format(time.RFC3339)
 		sig := ""
 		if len(s.privKey) > 0 {
-			sig = SignLease(s.privKey, leaseID, lenderID, borrowerID, matched.Name, matched.Agent, expiresAtStr)
+			sig = SignLease(s.privKey, leaseID, lenderID, borrowerID, matched.Name, effectiveAgent, expiresAtStr)
 		}
 
 		resp := LeaseResponse{
 			Status:       "approved",
 			LeaseID:      leaseID,
 			ProfileName:  matched.Name,
-			Agent:        matched.Agent,
+			Agent:        effectiveAgent,
 			Agents:       detectedAgents,
 			ExpiresAt:    expiresAt,
 			Payload:      payload,
@@ -493,7 +501,7 @@ func (s *Server) handleRequest(w http.ResponseWriter, r *http.Request) {
 		if err := s.store.SaveGrantedLease(GrantedLease{
 			LeaseID:      leaseID,
 			ProfileName:  matched.Name,
-			Agent:        matched.Agent,
+			Agent:        effectiveAgent,
 			Agents:       detectedAgents,
 			BorrowerID:   borrowerID,
 			BorrowerIP:   hostIP,
@@ -512,7 +520,7 @@ func (s *Server) handleRequest(w http.ResponseWriter, r *http.Request) {
 			Action:  "LEASE_GRANTED",
 			Actor:   borrowerID,
 			Profile: matched.Name,
-			Agent:   matched.Agent,
+			Agent:   effectiveAgent,
 			Details: fmt.Sprintf("Auto-approved lease %s (%s) for %v to %s", leaseID, matched.Name, duration, borrowerID),
 		})
 
@@ -543,7 +551,7 @@ func (s *Server) handleRequest(w http.ResponseWriter, r *http.Request) {
 		PeerID:         req.RequesterID,
 		PeerIP:         req.RequesterIP,
 		ProfileName:    matched.Name,
-		Agent:          matched.Agent,
+		Agent:          effectiveAgent,
 		RequestedHours: req.RequestedHours,
 		Status:         "pending",
 		CreatedAt:      time.Now(),
@@ -554,7 +562,7 @@ func (s *Server) handleRequest(w http.ResponseWriter, r *http.Request) {
 		Action:  "LEASE_REQUESTED",
 		Actor:   req.RequesterID,
 		Profile: matched.Name,
-		Agent:   matched.Agent,
+		Agent:   effectiveAgent,
 		Details: fmt.Sprintf("Lease request %s created by %s for %dh", reqID, req.RequesterID, req.RequestedHours),
 	})
 
@@ -1129,6 +1137,9 @@ func (s *Server) ApproveRequest(reqID string) (*LeaseResponse, error) {
 	if exists {
 		profileName = pr.matched.Name
 		agent = pr.matched.Agent
+		if reqAgent := strings.TrimSpace(pr.info.Request.Agent); reqAgent != "" && reqAgent != "all" {
+			agent = reqAgent
+		}
 		requesterID = pr.info.Request.RequesterID
 		requesterIP = pr.info.Request.RequesterIP
 		requestedHours = pr.info.Request.RequestedHours
@@ -1187,6 +1198,10 @@ func (s *Server) ApproveRequest(reqID string) (*LeaseResponse, error) {
 	leaseID := generateID("ls")
 
 	payload, err := s.packageCredentials(profileName, agent)
+	if err != nil && exists && pr.matched.Agent != "" && agent != pr.matched.Agent {
+		agent = pr.matched.Agent
+		payload, err = s.packageCredentials(profileName, agent)
+	}
 	if err != nil {
 		return nil, fmt.Errorf("failed to read credentials: %w", err)
 	}

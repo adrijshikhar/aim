@@ -476,6 +476,52 @@ func TestProvider_Hydrate_SameFileNoTruncate(t *testing.T) {
 	}
 }
 
+func TestProvider_Hydrate_LeasedProfileToLeasedProfile(t *testing.T) {
+	aimHome := t.TempDir()
+	t.Setenv("AIM_HOME", aimHome)
+
+	srcProfile := "peer-a:work"
+	dstProfile := "peer-b:work"
+	srcDir := filepath.Join(aimHome, "profiles", srcProfile)
+	dstDir := filepath.Join(aimHome, "profiles", dstProfile)
+	slug := "-Users-nemesis-Projects-aim"
+	projDir := filepath.Join(srcDir, ".claude", "projects", slug)
+	if err := os.MkdirAll(projDir, 0o700); err != nil {
+		t.Fatalf("MkdirAll src failed: %v", err)
+	}
+	if err := os.MkdirAll(dstDir, 0o700); err != nil {
+		t.Fatalf("MkdirAll dst failed: %v", err)
+	}
+
+	sessID := "11111111-2222-3333-4444-555555555555"
+	jsonlContent := `{"type":"user","message":{"role":"user","content":"Hello from lease A"},"sessionId":"` + sessID + `"}` + "\n"
+	if err := os.WriteFile(filepath.Join(projDir, sessID+".jsonl"), []byte(jsonlContent), 0o600); err != nil {
+		t.Fatalf("WriteFile session failed: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(srcDir, ".aim-lease.json"), []byte(`{"lease_id":"lease-a"}`), 0o600); err != nil {
+		t.Fatalf("WriteFile lease failed: %v", err)
+	}
+
+	p := NewProvider()
+	srcSess := session.NewSession(sessID, "Leased Claude Chat", "claude", srcProfile, false, time.Now())
+	srcSess.Cwd = "/Users/nemesis/Projects/aim"
+
+	gotID, err := p.Hydrate(context.Background(), &srcSess, dstDir, false)
+	if err != nil {
+		t.Fatalf("Hydrate between leased profiles failed: %v", err)
+	}
+	if gotID != sessID {
+		t.Fatalf("Hydrate returned id %q, want %q", gotID, sessID)
+	}
+	dstFile := filepath.Join(dstDir, ".claude", "projects", slug, sessID+".jsonl")
+	if _, err := os.Stat(dstFile); err != nil {
+		t.Fatalf("expected hydrated claude session at %s: %v", dstFile, err)
+	}
+	if _, err := os.Stat(filepath.Join(dstDir, ".aim-lease.json")); !os.IsNotExist(err) {
+		t.Fatalf("expected .aim-lease.json NOT to be copied to destination leased profile")
+	}
+}
+
 func TestProvider_ListSessions_ContextCanceled(t *testing.T) {
 	tempDir := t.TempDir()
 	projDir := filepath.Join(tempDir, ".claude", "projects", "slug1")

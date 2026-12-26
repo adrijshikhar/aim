@@ -815,3 +815,24 @@ func TestLeaseManager_RejectsMismatchedLenderNodeID(t *testing.T) {
 		t.Fatalf("expected unpinned peer rejection even when lender_node_id names peer-b, got %v", err)
 	}
 }
+
+func TestPeerMatchesIdentifier_LocalSuffix(t *testing.T) {
+	peer := PeerInfo{ID: "node-1", HostName: "Adrijs-MacBook-Pro.local", VPNIP: "10.8.0.5"}
+	cases := []struct {
+		id   string
+		want bool
+	}{
+		{"Adrijs-MacBook-Pro", true},
+		{"adrijs-macbook-pro.local", true},
+		{"Adrijs-MacBook-Pro.LOCAL", true},
+		{"node-1", true},
+		{"10.8.0.5", true},
+		{"other-host", false},
+		{"", false},
+	}
+	for _, tc := range cases {
+		if got := peerMatchesIdentifier(peer, tc.id); got != tc.want {
+			t.Errorf("peerMatchesIdentifier(%q) = %v, want %v", tc.id, got, tc.want)
+		}
+	}
+}

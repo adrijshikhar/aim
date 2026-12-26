@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/aim-cli/aim/internal/agents"
+	"github.com/aim-cli/aim/internal/agents/codex"
 	"github.com/aim-cli/aim/internal/config"
 	"github.com/aim-cli/aim/internal/merge"
 	"github.com/aim-cli/aim/internal/profile"
@@ -1159,6 +1160,67 @@ func TestTUI_DeleteModal_SharedProfile_UnlinkAndEntireDelete(t *testing.T) {
 
 	if len(mGemDel.Profiles()) != 0 {
 		t.Errorf("expected 0 profiles for gemini after final delete")
+	}
+}
+
+func TestTUI_DeleteModal_UnlinkedOnDiskCredentials(t *testing.T) {
+	baseDir := t.TempDir()
+	t.Setenv("AIM_HOME", baseDir)
+	pm := profile.NewProfileManager(baseDir)
+	pDir, err := pm.EnsureProfile("p")
+	if err != nil {
+		t.Fatalf("EnsureProfile failed: %v", err)
+	}
+	codexDir := filepath.Join(pDir, ".codex")
+	if err := os.MkdirAll(codexDir, 0700); err != nil {
+		t.Fatalf("MkdirAll failed: %v", err)
+	}
+	codexAuth := filepath.Join(codexDir, "auth.json")
+	if err := os.WriteFile(codexAuth, []byte(`{"token":"test"}`), 0600); err != nil {
+		t.Fatalf("WriteFile failed: %v", err)
+	}
+
+	cfg := config.NewDefaultConfig()
+	cfg.AddProfileAgent("p", "agy")
+	cfg.AddProfileAgent("p", "claude")
+	cfg.AddProfileAgent("p", "claude-desktop")
+
+	reg := agents.NewRegistry()
+	reg.Register(codex.NewAdapter())
+	m := NewModel(reg, pm, cfg)
+	m.agent = "codex"
+	m = m.refreshProfiles()
+
+	// Open delete modal on codex tab for profile "p" (not in cfg.Profiles["p"].Agents)
+	updated, _ := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'x'}})
+	mOpen := updated.(Model)
+	if !mOpen.IsDeleteModalActive() {
+		t.Fatalf("expected delete modal to be active")
+	}
+	if !mOpen.deleteModal.isShared {
+		t.Fatalf("expected isShared=true when profile has other configured agents")
+	}
+	if mOpen.DeleteModalFocusedIndex() != 2 {
+		t.Errorf("expected default focus on Cancel (index 2), got %d", mOpen.DeleteModalFocusedIndex())
+	}
+	view := mOpen.renderDeleteModal()
+	if !strings.Contains(view, "Detected unlinked 'codex' credentials") {
+		t.Errorf("expected unlinked credentials message in modal view, got:\n%s", view)
+	}
+
+	// Press '1' to remove codex only
+	updatedRm, _ := mOpen.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'1'}})
+	mAfter := updatedRm.(Model)
+	if mAfter.IsDeleteModalActive() {
+		t.Fatalf("expected delete modal to close after removing unlinked codex creds, err=%q", mAfter.deleteModal.err)
+	}
+	if _, err := os.Stat(codexAuth); !os.IsNotExist(err) {
+		t.Errorf("expected codex auth.json to be deleted, stat err=%v", err)
+	}
+	for _, ag := range []string{"agy", "claude", "claude-desktop"} {
+		if !cfg.HasAgent("p", ag) {
+			t.Errorf("expected configured agent %q to remain on profile 'p'", ag)
+		}
 	}
 }
 

@@ -11,6 +11,7 @@ import (
 	"github.com/aim-cli/aim/internal/config"
 	"github.com/aim-cli/aim/internal/logger"
 	"github.com/aim-cli/aim/internal/profile"
+	"github.com/aim-cli/aim/internal/share"
 	"github.com/aim-cli/aim/internal/telemetry"
 	"github.com/aim-cli/aim/internal/tui"
 	"github.com/charmbracelet/bubbles/textinput"
@@ -155,6 +156,17 @@ func handleTUIResume(ctx context.Context, res tui.Model, reg *agents.Registry, p
 	targetProfile, err := resolveUITargetProfile(pm, res.SelectedProfile(), sess.Profile, sess.Agent, dispID)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "Error: %v\n", err)
+		return 1
+	}
+	leaseMgr := share.NewLeaseManager(pm.ProfilesRoot())
+	if leaseMgr.HasLease(targetProfile) && leaseMgr.IsLeaseExpired(targetProfile) {
+		_ = leaseMgr.RevokeLease(targetProfile)
+		fmt.Fprintf(os.Stderr, "Error: leased profile %q has expired or was revoked\n", targetProfile)
+		return 1
+	}
+	if strings.Contains(targetProfile, ":") && !pm.ProfileExists(targetProfile) {
+		parts := strings.SplitN(targetProfile, ":", 2)
+		fmt.Fprintf(os.Stderr, "Error: leased profile %q is not installed locally; request it first with: aim share request %s %s\n", targetProfile, parts[0], parts[1])
 		return 1
 	}
 	resumeCmd := newResumeCmd(reg, pm)

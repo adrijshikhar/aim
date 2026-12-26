@@ -2,6 +2,7 @@ package tui
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/charmbracelet/bubbles/key"
@@ -13,6 +14,7 @@ type deleteModalState struct {
 	active        bool
 	targetProfile string
 	isShared      bool
+	inConfig      bool
 	agents        []string
 	focusedIndex  int
 	err           string
@@ -39,7 +41,8 @@ func (m Model) openDeleteModal() (Model, tea.Cmd) {
 	if m.cfg != nil {
 		agentsList = m.cfg.GetProfileAgents(target)
 	}
-	isShared := len(agentsList) > 1
+	inConfig := slices.Contains(agentsList, m.agent)
+	isShared := len(agentsList) > 1 || (len(agentsList) > 0 && !inConfig)
 	defaultFocus := 1
 	if isShared {
 		defaultFocus = 2
@@ -48,6 +51,7 @@ func (m Model) openDeleteModal() (Model, tea.Cmd) {
 		active:        true,
 		targetProfile: target,
 		isShared:      isShared,
+		inConfig:      inConfig,
 		agents:        agentsList,
 		focusedIndex:  defaultFocus,
 	}
@@ -172,12 +176,21 @@ func (m Model) renderDeleteModal() string {
 
 	if m.deleteModal.isShared {
 		agentsStr := strings.Join(m.deleteModal.agents, ", ")
-		b.WriteString(lipgloss.NewStyle().Foreground(TextSecondary).Render(
-			fmt.Sprintf("Profile %q is shared across: %s", pName, agentsStr),
-		) + "\n")
-		b.WriteString(lipgloss.NewStyle().Foreground(TextMuted).Render(
-			fmt.Sprintf("Do you want to unlink '%s' or delete the entire profile?", m.agent),
-		) + "\n\n")
+		if m.deleteModal.inConfig {
+			b.WriteString(lipgloss.NewStyle().Foreground(TextSecondary).Render(
+				fmt.Sprintf("Profile %q is shared across: %s", pName, agentsStr),
+			) + "\n")
+			b.WriteString(lipgloss.NewStyle().Foreground(TextMuted).Render(
+				fmt.Sprintf("Do you want to unlink '%s' or delete the entire profile?", m.agent),
+			) + "\n\n")
+		} else {
+			b.WriteString(lipgloss.NewStyle().Foreground(TextSecondary).Render(
+				fmt.Sprintf("Profile %q is configured for: %s", pName, agentsStr),
+			) + "\n")
+			b.WriteString(lipgloss.NewStyle().Foreground(TextMuted).Render(
+				fmt.Sprintf("Detected unlinked '%s' credentials. Remove '%s' only or delete the entire profile?", m.agent, m.agent),
+			) + "\n\n")
+		}
 
 		btn0Style := ModalBtnInactiveStyle
 		btn1Style := ModalBtnInactiveStyle

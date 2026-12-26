@@ -917,3 +917,36 @@ func TestResumeCmd_DirectoryAware_And_SessionResumer(t *testing.T) {
 		}
 	})
 }
+
+func TestResumeCmd_MissingLeasedProfileErrorsClearly(t *testing.T) {
+	tempDir := t.TempDir()
+	t.Setenv("AIM_HOME", tempDir)
+	t.Setenv("AIM_REAL_HOME", tempDir)
+	t.Setenv("HOME", tempDir)
+
+	reg := agents.NewRegistry()
+	reg.Register(claude.NewAdapter())
+	pm := profile.NewProfileManager(tempDir)
+	srcDir, _ := pm.EnsureProfile("work")
+	sessID := "a1111111-2222-3333-4444-555555555555"
+	projDir := filepath.Join(srcDir, ".claude", "projects", "testproj")
+	_ = os.MkdirAll(projDir, 0o700)
+	_ = os.WriteFile(filepath.Join(projDir, sessID+".jsonl"), []byte(`{"type":"user","message":{"role":"user","content":"hi"},"sessionId":"`+sessID+`"}`+"\n"), 0o600)
+
+	cmd := newResumeCmd(reg, pm)
+	var buf bytes.Buffer
+	cmd.SetOut(&buf)
+	cmd.SetErr(&buf)
+	cmd.SetArgs([]string{"claude", "peer-a:missing", sessID})
+
+	err := cmd.Execute()
+	if err == nil {
+		t.Fatalf("expected error for missing leased profile, got nil")
+	}
+	if !strings.Contains(err.Error(), "not installed locally") || !strings.Contains(err.Error(), "aim share request peer-a missing") {
+		t.Fatalf("unexpected error message: %v", err)
+	}
+	if pm.ProfileExists("peer-a:missing") {
+		t.Fatalf("expected missing leased profile NOT to be created on disk")
+	}
+}
