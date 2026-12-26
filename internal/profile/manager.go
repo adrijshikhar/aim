@@ -541,7 +541,8 @@ func (m *ProfileManager) RemoveAgent(profileName, agentName string, cfg *config.
 	if !dirExists && !cfgExists {
 		return false, fmt.Errorf("profile '%s' does not exist", profileName)
 	}
-	if !cfg.HasAgent(profileName, agentName) {
+	inConfig := cfg.HasAgent(profileName, agentName)
+	if !inConfig && !(dirExists && hasAgentCredentialsOnDisk(canonicalAuthAgent(agentName), pDir)) {
 		return false, fmt.Errorf("agent %q is not associated with profile %q", agentName, profileName)
 	}
 

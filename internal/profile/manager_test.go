@@ -274,6 +274,29 @@ func TestProfileManager_DeleteProfileAndRemoveAgent(t *testing.T) {
 		t.Errorf("expected error removing non-existent agent from shared profile")
 	}
 
+	// 2b. Remove unlinked agent that has on-disk credentials purges those credentials and keeps profile
+	codexDir := filepath.Join(pm.ProfileDir("shared"), ".codex")
+	if err := os.MkdirAll(codexDir, 0700); err != nil {
+		t.Fatalf("failed to create .codex dir: %v", err)
+	}
+	codexAuth := filepath.Join(codexDir, "auth.json")
+	if err := os.WriteFile(codexAuth, []byte(`{"token":"abc"}`), 0600); err != nil {
+		t.Fatalf("failed to write codex auth.json: %v", err)
+	}
+	cleanedUp, err := pm.RemoveAgent("shared", "codex", cfg)
+	if err != nil {
+		t.Fatalf("unexpected error removing unlinked codex creds: %v", err)
+	}
+	if cleanedUp {
+		t.Errorf("expected cleanedUp=false when configured agents remain")
+	}
+	if _, err := os.Stat(codexAuth); !os.IsNotExist(err) {
+		t.Errorf("expected codex auth.json to be purged, stat err=%v", err)
+	}
+	if !cfg.HasAgent("shared", "agy") || !cfg.HasAgent("shared", "gemini") {
+		t.Errorf("expected agy and gemini to remain in config")
+	}
+
 	// 3. Remove non-existent profile returns error
 	_, err = pm.RemoveAgent("nonexistent", "agy", cfg)
 	if err == nil {
@@ -281,7 +304,7 @@ func TestProfileManager_DeleteProfileAndRemoveAgent(t *testing.T) {
 	}
 
 	// 4. Remove agy from shared profile (gemini remains, dir preserved)
-	cleanedUp, err := pm.RemoveAgent("shared", "agy", cfg)
+	cleanedUp, err = pm.RemoveAgent("shared", "agy", cfg)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}

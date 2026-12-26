@@ -824,6 +824,53 @@ INSERT INTO thread_spawn_edges VALUES ('%s', '%s', 'open');
 	}
 }
 
+func TestProvider_Hydrate_LeasedProfileToLeasedProfile(t *testing.T) {
+	aimHome := t.TempDir()
+	t.Setenv("AIM_HOME", aimHome)
+
+	srcProfile := "peer-a:work"
+	dstProfile := "peer-b:work"
+	srcDir := filepath.Join(aimHome, "profiles", srcProfile)
+	dstDir := filepath.Join(aimHome, "profiles", dstProfile)
+
+	sessID := "01a09eb7-2f6c-7c52-895f-218f9ac9eeaa"
+	srcRolloutDir := filepath.Join(srcDir, ".codex", "sessions", "2026", "12", "26")
+	if err := os.MkdirAll(srcRolloutDir, 0o700); err != nil {
+		t.Fatalf("MkdirAll src failed: %v", err)
+	}
+	if err := os.MkdirAll(dstDir, 0o700); err != nil {
+		t.Fatalf("MkdirAll dst failed: %v", err)
+	}
+	rolloutPath := filepath.Join(srcRolloutDir, fmt.Sprintf("rollout-%s.jsonl", sessID))
+	content := fmt.Sprintf(`{"type":"session_meta","payload":{"id":"%s","cwd":"/tmp/proj"}}`+"\n", sessID)
+	if err := os.WriteFile(rolloutPath, []byte(content), 0o600); err != nil {
+		t.Fatalf("WriteFile rollout failed: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(srcDir, ".aim-lease.json"), []byte(`{"lease_id":"lease-a"}`), 0o600); err != nil {
+		t.Fatalf("WriteFile lease failed: %v", err)
+	}
+
+	p := codex.NewProvider()
+	srcSession := session.NewSession(sessID, "Leased Chat", "codex", srcProfile, false, time.Now())
+	// Intentionally leave StoragePath empty so resolveSrcCodexDir must accept srcProfile containing ':'.
+	srcSession.StoragePath = ""
+
+	gotID, err := p.Hydrate(context.Background(), &srcSession, dstDir, false)
+	if err != nil {
+		t.Fatalf("Hydrate between leased profiles failed: %v", err)
+	}
+	if gotID != sessID {
+		t.Fatalf("Hydrate returned id %q, want %q", gotID, sessID)
+	}
+	dstRollout := filepath.Join(dstDir, ".codex", "sessions", "2026", "12", "26", fmt.Sprintf("rollout-%s.jsonl", sessID))
+	if _, err := os.Stat(dstRollout); err != nil {
+		t.Fatalf("expected hydrated rollout at %s: %v", dstRollout, err)
+	}
+	if _, err := os.Stat(filepath.Join(dstDir, ".aim-lease.json")); !os.IsNotExist(err) {
+		t.Fatalf("expected .aim-lease.json NOT to be copied to destination leased profile")
+	}
+}
+
 func TestProvider_ResolveCwdAndSummary(t *testing.T) {
 	sqliteBin, err := exec.LookPath("sqlite3")
 	if err != nil {
