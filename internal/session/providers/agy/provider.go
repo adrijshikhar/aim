@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/url"
@@ -341,7 +342,7 @@ func extractTranscriptSummary(brainDir string) string {
 	// Read up to 32KB to find the initial user request or summary
 	buf := make([]byte, 32768)
 	n, err := f.Read(buf)
-	if n == 0 || (err != nil && err != io.EOF) {
+	if n == 0 || (err != nil && !errors.Is(err, io.EOF)) {
 		return ""
 	}
 	rawStr := string(buf[:n])
@@ -572,7 +573,7 @@ func extractTranscriptCwd(brainDir string) string {
 
 	buf := make([]byte, 32768)
 	n, err := f.Read(buf)
-	if n == 0 || (err != nil && err != io.EOF) {
+	if n == 0 || (err != nil && !errors.Is(err, io.EOF)) {
 		return ""
 	}
 	content := string(buf[:n])

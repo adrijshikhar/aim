@@ -336,3 +336,29 @@ func TestReadDaemonLogs(t *testing.T) {
 		t.Errorf("unexpected offset lines: %+v", lines)
 	}
 }
+
+func TestReadDaemonLogs_OffsetBeyondTotal(t *testing.T) {
+	tmpDir := t.TempDir()
+	logPath := filepath.Join(tmpDir, "daemon.log")
+	if err := AppendDaemonLog(logPath, "INFO", "only-one"); err != nil {
+		t.Fatal(err)
+	}
+	lines, total, err := ReadDaemonLogs(logPath, 10, 5)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if total != 1 || len(lines) != 0 {
+		t.Errorf("got lines=%v total=%d, want empty with total=1", lines, total)
+	}
+}
+
+func TestStatus_UninstalledBaseDir(t *testing.T) {
+	baseDir := t.TempDir()
+	info, err := Status(baseDir)
+	if err != nil {
+		t.Fatalf("Status failed: %v", err)
+	}
+	if info == nil || info.Label == "" {
+		t.Fatalf("expected non-nil ServiceInfo with label, got %+v", info)
+	}
+}

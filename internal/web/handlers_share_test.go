@@ -261,3 +261,67 @@ func TestHandleShare_ReleaseCleanRevokeAndSchedules(t *testing.T) {
 		t.Fatalf("delete schedule: got %d body=%s", w.Code, w.Body.String())
 	}
 }
+
+func TestHandleShare_ApproveDenyAndPollFlows(t *testing.T) {
+	srv, store := newTestShareWebServer(t)
+
+	// Approve validation: missing request_id
+	w := httptest.NewRecorder()
+	srv.handleApproveShareRequest(w, httptest.NewRequestWithContext(context.Background(), http.MethodPost, "/api/share/approve", strings.NewReader(`{}`)))
+	if w.Code != http.StatusBadRequest {
+		t.Fatalf("approve empty id: got %d, want 400", w.Code)
+	}
+
+	// Deny validation: missing request_id
+	w = httptest.NewRecorder()
+	srv.handleDenyShareRequest(w, httptest.NewRequestWithContext(context.Background(), http.MethodPost, "/api/share/deny", strings.NewReader(`{}`)))
+	if w.Code != http.StatusBadRequest {
+		t.Fatalf("deny empty id: got %d, want 400", w.Code)
+	}
+
+	// Poll validation: GET -> 405, missing request_id -> 400, unknown -> 404
+	w = httptest.NewRecorder()
+	srv.handlePollShareRequest(w, httptest.NewRequestWithContext(context.Background(), http.MethodGet, "/api/share/poll", nil))
+	if w.Code != http.StatusMethodNotAllowed {
+		t.Fatalf("GET poll: got %d, want 405", w.Code)
+	}
+	w = httptest.NewRecorder()
+	srv.handlePollShareRequest(w, httptest.NewRequestWithContext(context.Background(), http.MethodPost, "/api/share/poll", strings.NewReader(`{}`)))
+	if w.Code != http.StatusBadRequest {
+		t.Fatalf("poll empty id: got %d, want 400", w.Code)
+	}
+	w = httptest.NewRecorder()
+	srv.handlePollShareRequest(w, httptest.NewRequestWithContext(context.Background(), http.MethodPost, "/api/share/poll", strings.NewReader(`{"request_id":"req_unknown"}`)))
+	if w.Code != http.StatusNotFound {
+		t.Fatalf("poll unknown id: got %d, want 404", w.Code)
+	}
+
+	// Request lease validation: missing peer / profile
+	w = httptest.NewRecorder()
+	srv.handleRequestShareLease(w, httptest.NewRequestWithContext(context.Background(), http.MethodPost, "/api/share/request", strings.NewReader(`{}`)))
+	if w.Code != http.StatusBadRequest {
+		t.Fatalf("request missing fields: got %d, want 400", w.Code)
+	}
+
+	// Save pending incoming request and verify deny succeeds locally when daemon isn't listening
+	if err := store.SaveShareRequest(share.ShareRequestRecord{
+		ID:          "req_deny_1",
+		Direction:   "incoming",
+		PeerID:      "peer-d",
+		ProfileName: "work",
+		Agent:       "codex",
+		Status:      "pending",
+		ExpiresAt:   time.Now().Add(time.Hour),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	w = httptest.NewRecorder()
+	srv.handleDenyShareRequest(w, httptest.NewRequestWithContext(context.Background(), http.MethodPost, "/api/share/deny", strings.NewReader(`{"request_id":"req_deny_1"}`)))
+	if w.Code != http.StatusOK {
+		t.Fatalf("deny pending request: got %d body=%s", w.Code, w.Body.String())
+	}
+	rec, err := store.GetShareRequest("req_deny_1")
+	if err != nil || rec == nil || rec.Status != "denied" {
+		t.Fatalf("expected denied status persisted, err=%v rec=%+v", err, rec)
+	}
+}

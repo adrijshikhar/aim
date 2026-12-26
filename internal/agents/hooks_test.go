@@ -88,6 +88,30 @@ func TestSetupLeasedProfileHooks(t *testing.T) {
 			profileName: "",
 			wantErr:     true,
 		},
+		{
+			name:        "rejects dot-dot traversal in profile name",
+			agent:       "codex",
+			profileName: "..",
+			wantErr:     true,
+		},
+		{
+			name:        "rejects leading colon in profile name",
+			agent:       "codex",
+			profileName: ":work",
+			wantErr:     true,
+		},
+		{
+			name:        "rejects trailing colon in profile name",
+			agent:       "codex",
+			profileName: "peer:",
+			wantErr:     true,
+		},
+		{
+			name:        "rejects multiple colons in profile name",
+			agent:       "codex",
+			profileName: "a:b:c",
+			wantErr:     true,
+		},
 	}
 
 	for _, tt := range tests {

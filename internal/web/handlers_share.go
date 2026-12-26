@@ -509,6 +509,10 @@ func (s *Server) handleRequestShareLease(w http.ResponseWriter, r *http.Request)
 		writeJSONError(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	if strings.TrimSpace(req.Peer) == "" || strings.TrimSpace(req.Profile) == "" {
+		writeJSONError(w, http.StatusBadRequest, "peer and profile are required")
+		return
+	}
 
 	store := s.getShareStore()
 	targetHost := req.Peer

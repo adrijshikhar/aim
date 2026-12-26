@@ -332,7 +332,7 @@ func awaitWebBackgroundReady(ctx context.Context, port int, serverURL string, ch
 		select {
 		case err := <-childErrChan:
 			if err != nil {
-				return fmt.Errorf("web dashboard exited unexpectedly (%v). Check logs at %s", err, webLogPath())
+				return fmt.Errorf("web dashboard exited unexpectedly (%w); check logs at %s", err, webLogPath())
 			}
 			return fmt.Errorf("web dashboard exited unexpectedly. Check logs at %s", webLogPath())
 		default:

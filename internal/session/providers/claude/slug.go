@@ -39,7 +39,9 @@ func SlugToPath(slug string) string {
 		return ""
 	}
 	if cached, ok := slugCache.Load(slug); ok {
-		return cached.(string)
+		if s, ok := cached.(string); ok {
+			return s
+		}
 	}
 	res := slugToPathUncached(slug)
 	slugCache.Store(slug, res)
