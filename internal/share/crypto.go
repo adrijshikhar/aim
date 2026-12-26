@@ -3,6 +3,8 @@ package share
 import (
 	"crypto/ed25519"
 	"crypto/rand"
+	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
 	"fmt"
 	"os"
@@ -53,6 +55,16 @@ func EnsureNodeKeypair(aimDir string) (ed25519.PublicKey, ed25519.PrivateKey, er
 	}
 
 	return pub, priv, nil
+}
+
+// KeyFingerprint returns the SHA-256 of a node's public key in the form ssh-keygen
+// prints, for two people to compare. It is empty for anything but a full key.
+func KeyFingerprint(pub ed25519.PublicKey) string {
+	if len(pub) != ed25519.PublicKeySize {
+		return ""
+	}
+	sum := sha256.Sum256(pub)
+	return "SHA256:" + base64.RawStdEncoding.EncodeToString(sum[:])
 }
 
 // CanonicalRevocationString formats the revocation parameters into a deterministic manifest string.

@@ -83,7 +83,7 @@ func TestLeaseManagerInstallAndExpiry(t *testing.T) {
 		ExpiresAt:   time.Now().Add(1 * time.Hour),
 		Payload: &SharePayload{
 			Files: map[string]string{
-				".claude/.credentials.json": base64.StdEncoding.EncodeToString([]byte(`{"token":"valid"}`)),
+				".claude/.credentials.json": base64.StdEncoding.EncodeToString([]byte(`{"claudeAiOauth":{"accessToken":"valid"}}`)),
 			},
 		},
 	}
@@ -98,7 +98,7 @@ func TestLeaseManagerInstallAndExpiry(t *testing.T) {
 
 	credsFile := filepath.Join(profilesDir, localName, ".claude", ".credentials.json")
 	data, err := os.ReadFile(credsFile)
-	if err != nil || string(data) != `{"token":"valid"}` {
+	if err != nil || string(data) != `{"claudeAiOauth":{"accessToken":"valid"}}` {
 		t.Errorf("credential file not written properly: %v", err)
 	}
 
@@ -566,7 +566,7 @@ func TestLeaseManagerRevokeLeaseAndScrub(t *testing.T) {
 		ExpiresAt:   time.Now().Add(2 * time.Hour),
 		Payload: &SharePayload{
 			Files: map[string]string{
-				".claude/.credentials.json": base64.StdEncoding.EncodeToString([]byte(`{"token":"secret"}`)),
+				".claude/.credentials.json": base64.StdEncoding.EncodeToString([]byte(`{"claudeAiOauth":{"accessToken":"secret"}}`)),
 			},
 		},
 	}
@@ -712,7 +712,7 @@ func TestLeaseManager_RevokeLeaseByID(t *testing.T) {
 		ExpiresAt:   time.Now().Add(1 * time.Hour),
 		Payload: &SharePayload{
 			Files: map[string]string{
-				".claude/.credentials.json": base64.StdEncoding.EncodeToString([]byte(`{"token":"secret-token"}`)),
+				".claude/.credentials.json": base64.StdEncoding.EncodeToString([]byte(`{"claudeAiOauth":{"accessToken":"secret-token"}}`)),
 			},
 		},
 	}

@@ -6,16 +6,20 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
-	"net/netip"
-	neturl "net/url"
+	"net/http/httptrace"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
+	"unicode"
+
+	"github.com/aim-cli/aim/internal/logger"
 )
 
 type DiscoveryService struct {
@@ -30,6 +34,9 @@ func NewDiscovery(store *ShareStore, port int) *DiscoveryService {
 		port:  port,
 		httpClient: &http.Client{
 			Timeout: 1500 * time.Millisecond,
+			// Without a proxy or redirects, the connection leads to the very machine that was named.
+			Transport:     &http.Transport{DisableKeepAlives: true},
+			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 		},
 	}
 }
@@ -110,8 +117,29 @@ func (pr *PingResponse) UnmarshalJSON(data []byte) error {
 	return nil
 }
 
+// PingPeerWithURL asks the machine at rawURL who it is and saves it as a peer under the name in rawURL.
 func (d *DiscoveryService) PingPeerWithURL(ctx context.Context, rawURL string) (*PeerInfo, error) {
-	req, err := http.NewRequestWithContext(ctx, "GET", rawURL+"/api/share/ping", nil)
+	peer, err := d.ping(ctx, rawURL)
+	if err != nil {
+		return nil, err
+	}
+	if d.store != nil {
+		saved, err := d.store.savePeer(*peer)
+		if err != nil {
+			return nil, fmt.Errorf("persist peer: %w", err)
+		}
+		return &saved, nil
+	}
+	return peer, nil
+}
+
+// ping asks the machine at rawURL who it is and saves nothing.
+func (d *DiscoveryService) ping(ctx context.Context, rawURL string) (*PeerInfo, error) {
+	var remoteAddr string
+	ctx = httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{
+		GotConn: func(info httptrace.GotConnInfo) { remoteAddr = info.Conn.RemoteAddr().String() },
+	})
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL+"/api/share/ping", nil)
 	if err != nil {
 		return nil, err
 	}
@@ -119,7 +147,7 @@ func (d *DiscoveryService) PingPeerWithURL(ctx context.Context, rawURL string) (
 	if err != nil {
 		return nil, err
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 
 	if resp.StatusCode != http.StatusOK {
 		return nil, fmt.Errorf("unexpected status: %s", resp.Status)
@@ -129,62 +157,55 @@ func (d *DiscoveryService) PingPeerWithURL(ctx context.Context, rawURL string) (
 	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&pr); err != nil {
 		return nil, err
 	}
-
-	vpnIP := normalizeVerifiedPeerIP(pr.VPNIP, rawURL)
-	peer := &PeerInfo{
+	if err := pr.validate(); err != nil {
+		return nil, err
+	}
+	dialed := req.URL.Hostname()
+	return &PeerInfo{
 		ID:             pr.NodeID,
 		HostName:       pr.HostName,
-		VPNIP:          vpnIP,
+		VPNIP:          observedPeerIP(dialed, remoteAddr),
 		Port:           d.port,
 		LastSeen:       time.Now(),
 		Profiles:       pr.Profiles,
 		SharedProfiles: pr.SharedProfiles,
 		PublicKey:      pr.PublicKey,
-	}
-	if d.store != nil {
-		if err := d.store.SavePeer(*peer); err != nil {
-			return nil, fmt.Errorf("persist peer: %w", err)
-		}
-	}
-	return peer, nil
+		Addresses:      []string{dialed},
+	}, nil
 }
 
-func normalizeVerifiedPeerIP(claimedIP, dialedURL string) string {
-	candidate := strings.TrimSpace(claimedIP)
-	if candidate != "" {
-		if h, _, err := net.SplitHostPort(candidate); err == nil {
-			candidate = h
-		}
-		candidate = strings.Trim(candidate, "[]")
-		if idx := strings.IndexByte(candidate, '%'); idx >= 0 {
-			candidate = candidate[:idx]
-		}
-		if addr, err := netip.ParseAddr(candidate); err == nil && addr.IsValid() && !addr.IsUnspecified() {
-			return addr.String()
+// validate refuses names that would garble the terminal: they are printed next to the key fingerprint, and a
+// control sequence there could fake or hide it.
+func (pr *PingResponse) validate() error {
+	names := append([]string{pr.NodeID, pr.HostName}, pr.Profiles...)
+	for _, p := range pr.SharedProfiles {
+		names = append(names, p.Name, p.Agent)
+		names = append(names, p.Agents...)
+	}
+	for _, name := range names {
+		if strings.ContainsFunc(name, func(r rune) bool { return !unicode.IsPrint(r) }) {
+			return errors.New("the peer sent a name with unprintable characters")
 		}
 	}
-	u, err := neturl.Parse(dialedURL)
-	if err != nil || u.Host == "" {
-		return ""
-	}
-	host := u.Hostname()
-	if addr, err := netip.ParseAddr(host); err == nil && addr.IsValid() && !addr.IsUnspecified() {
-		return addr.String()
-	}
-	return host
+	return nil
 }
 
+// PingPeer asks target who it is and saves it as a peer under that name.
 func (d *DiscoveryService) PingPeer(ctx context.Context, target string) (*PeerInfo, error) {
+	return d.PingPeerWithURL(ctx, d.pingURL(target))
+}
+
+func (d *DiscoveryService) pingURL(target string) string {
 	if strings.HasPrefix(target, "http://") || strings.HasPrefix(target, "https://") {
-		return d.PingPeerWithURL(ctx, target)
+		return target
 	}
 	if host, port, err := net.SplitHostPort(target); err == nil {
-		return d.PingPeerWithURL(ctx, fmt.Sprintf("http://%s", net.JoinHostPort(host, port)))
+		return "http://" + net.JoinHostPort(host, port)
 	}
-	url := fmt.Sprintf("http://%s", net.JoinHostPort(target, strconv.Itoa(d.port)))
-	return d.PingPeerWithURL(ctx, url)
+	return "http://" + net.JoinHostPort(target, strconv.Itoa(d.port))
 }
 
+// RefreshPeers pings the saved peers and returns them with what they share now. It adds no peer and no key.
 func (d *DiscoveryService) RefreshPeers(ctx context.Context) ([]PeerInfo, error) {
 	known := d.store.GetPeers()
 	if len(known) == 0 {
@@ -192,44 +213,43 @@ func (d *DiscoveryService) RefreshPeers(ctx context.Context) ([]PeerInfo, error)
 	}
 
 	var wg sync.WaitGroup
-	var mu sync.Mutex
-	updated := make([]PeerInfo, 0, len(known))
-
-	for _, p := range known {
-		wg.Add(1)
-		go func(peer PeerInfo) {
-			defer wg.Done()
-			target := peer.HostName
-			if target == "" {
-				target = peer.VPNIP
-			}
-			hostOnly := target
-			if h, _, err := net.SplitHostPort(target); err == nil {
-				hostOnly = h
-			}
-			pingCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
-			defer cancel()
-			res, err := d.PingPeer(pingCtx, hostOnly)
-			if err != nil && peer.VPNIP != "" && peer.VPNIP != target {
-				vpnHostOnly := peer.VPNIP
-				if vh, _, err := net.SplitHostPort(peer.VPNIP); err == nil {
-					vpnHostOnly = vh
-				}
-				res, err = d.PingPeer(pingCtx, vpnHostOnly)
-			}
-			if err != nil && !strings.Contains(hostOnly, ".") {
-				res, err = d.PingPeer(pingCtx, hostOnly+".local")
-			}
-			mu.Lock()
-			if err == nil && res != nil {
-				updated = append(updated, *res)
-			} else {
-				updated = append(updated, peer)
-			}
-			mu.Unlock()
-		}(p)
+	updated := make([]PeerInfo, len(known))
+	for i, p := range known {
+		wg.Go(func() { updated[i] = d.refresh(ctx, p) })
 	}
-
 	wg.Wait()
 	return updated, nil
+}
+
+// refresh returns peer as it is now, or unchanged when no address leads to the same machine.
+func (d *DiscoveryService) refresh(ctx context.Context, peer PeerInfo) PeerInfo {
+	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+
+	var targets []string
+	for _, name := range append([]string{peer.HostName, peer.VPNIP}, peer.Addresses...) {
+		if host := stripPortAndZone(name); host != "" && !slices.Contains(targets, host) {
+			targets = append(targets, host)
+		}
+	}
+	if host := stripPortAndZone(peer.HostName); host != "" && !strings.Contains(host, ".") {
+		targets = append(targets, host+".local")
+	}
+
+	for _, target := range targets {
+		seen, err := d.ping(ctx, d.pingURL(target))
+		if err != nil {
+			continue
+		}
+		if len(peer.PublicKey) > 0 && !peer.PublicKey.Equal(seen.PublicKey) || len(peer.PublicKey) == 0 && peer.ID != seen.ID {
+			logger.Debug("[share] refresh of peer %q ignored: another machine answers at %s", peer.label(), target)
+			continue
+		}
+		saved, err := d.store.refreshPeer(peer, *seen)
+		if err != nil {
+			logger.Debug("[share] refresh of peer %q not saved: %v", peer.label(), err)
+		}
+		return saved
+	}
+	return peer
 }

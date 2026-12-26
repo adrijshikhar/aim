@@ -193,7 +193,7 @@ func TestShareMCPServer_CallRequestLease(t *testing.T) {
 	}))
 	defer mockServer.Close()
 
-	client := share.NewClient(4319)
+	client := share.NewClient(4319, nil)
 	client.SetBaseURLOverride(mockServer.URL)
 
 	server := NewShareMCPServer(tempDir, profilesDir, profName)
@@ -343,7 +343,7 @@ func TestShareMCPServer_CallRequestLease_PendingPoll(t *testing.T) {
 	}))
 	defer mockServer.Close()
 
-	client := share.NewClient(4319)
+	client := share.NewClient(4319, nil)
 	client.SetBaseURLOverride(mockServer.URL)
 
 	server := NewShareMCPServer(tempDir, profilesDir, profName)

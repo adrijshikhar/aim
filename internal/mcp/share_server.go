@@ -52,7 +52,7 @@ func (s *ShareMCPServer) getClient() *share.Client {
 	if s.client != nil {
 		return s.client
 	}
-	return share.NewClient(4319)
+	return share.NewClient(4319, share.PeersIn(s.getAimDir()))
 }
 
 func (s *ShareMCPServer) getProfileName() string {
@@ -441,29 +441,8 @@ func (s *ShareMCPServer) callRequestLease(ctx context.Context, id any, rawArgs j
 
 	client := s.getClient()
 	aimDir := s.getAimDir()
-
-	targetHost := meta.SourcePeer
-	if aimDir != "" {
-		store := share.NewStore(aimDir)
-		for _, p := range store.GetPeers() {
-			shortHost := strings.TrimSuffix(strings.ToLower(p.HostName), ".local")
-			if strings.EqualFold(p.HostName, meta.SourcePeer) ||
-				strings.EqualFold(shortHost, strings.ToLower(meta.SourcePeer)) ||
-				p.VPNIP == meta.SourcePeer ||
-				(p.ID != "" && p.ID == meta.SourcePeer) ||
-				(meta.LenderNodeID != "" && p.ID == meta.LenderNodeID) {
-				if p.VPNIP == meta.SourcePeer {
-					targetHost = p.VPNIP
-				} else if p.HostName != "" {
-					targetHost = p.HostName
-				} else if p.VPNIP != "" {
-					targetHost = p.VPNIP
-				}
-				break
-			}
-		}
-		_ = store.Close()
-	}
+	peers := share.PeersIn(aimDir)
+	lender, _ := meta.Lender(peers)
 
 	agentName := meta.Agent
 	if agentName == "" && len(meta.Agents) > 0 {
@@ -473,16 +452,9 @@ func (s *ShareMCPServer) callRequestLease(ctx context.Context, id any, rawArgs j
 		agentName = "all"
 	}
 
-	reqCtx, reqCancel := context.WithTimeout(ctx, 10*time.Second)
-	resp, err := client.RequestLease(reqCtx, targetHost, meta.SourceProfile, agentName, hours)
-	reqCancel()
-	if err != nil && !strings.Contains(targetHost, ".") && !strings.Contains(targetHost, ":") && !strings.HasPrefix(targetHost, "http://") && !strings.HasPrefix(targetHost, "https://") {
-		// Retry with .local for zero-conf mDNS resolution
-		retryCtx, retryCancel := context.WithTimeout(ctx, 10*time.Second)
-		resp, err = client.RequestLease(retryCtx, targetHost+".local", meta.SourceProfile, agentName, hours)
-		retryCancel()
-	}
-
+	resp, targetHost, err := share.AskPeer(ctx, peers, lender, 10*time.Second, func(ctx context.Context, address string) (*share.LeaseResponse, error) {
+		return client.RequestLease(ctx, address, meta.SourceProfile, agentName, hours)
+	})
 	if err != nil {
 		return JSONRPCResponse{
 			JSONRPC: "2.0",
@@ -518,6 +490,18 @@ func (s *ShareMCPServer) callRequestLease(ctx context.Context, id any, rawArgs j
 				}
 			case <-pollTicker.C:
 				pResp, pErr := client.PollLease(pollCtx, targetHost, resp.RequestID)
+				if share.IsPeerTrustError(pErr) {
+					return JSONRPCResponse{
+						JSONRPC: "2.0",
+						ID:      id,
+						Result: ToolResult{
+							Content: []ToolContent{
+								{Type: "text", Text: fmt.Sprintf("Lease renewal request failed: %v", pErr)},
+							},
+							IsError: true,
+						},
+					}
+				}
 				if pErr == nil && pResp != nil {
 					if pResp.Status == "approved" {
 						resp = pResp

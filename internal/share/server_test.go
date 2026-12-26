@@ -26,13 +26,13 @@ func TestServerAutoApproveRequest(t *testing.T) {
 	profilesDir := filepath.Join(aimDir, "profiles")
 	workDir := filepath.Join(profilesDir, "work", ".claude")
 	_ = os.MkdirAll(workDir, 0700)
-	_ = os.WriteFile(filepath.Join(workDir, ".credentials.json"), []byte(`{"token":"secret-token"}`), 0600)
+	_ = os.WriteFile(filepath.Join(workDir, ".credentials.json"), []byte(`{"claudeAiOauth":{"accessToken":"secret-token"}}`), 0600)
 
 	server := NewServer(store, profilesDir, "alice-node", 4319)
 	ts := httptest.NewServer(server.Handler())
 	defer ts.Close()
 
-	client := NewClient(4319)
+	client := NewClient(4319, nil)
 	client.baseURLOverride = ts.URL
 
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
@@ -50,7 +50,7 @@ func TestServerAutoApproveRequest(t *testing.T) {
 	}
 	b64 := resp.Payload.Files[".claude/.credentials.json"]
 	decoded, _ := base64.StdEncoding.DecodeString(b64)
-	if string(decoded) != `{"token":"secret-token"}` {
+	if string(decoded) != `{"claudeAiOauth":{"accessToken":"secret-token"}}` {
 		t.Errorf("expected secret-token, got %s", string(decoded))
 	}
 }
@@ -64,13 +64,13 @@ func TestServerManualPendingRequestAndApproval(t *testing.T) {
 	profilesDir := filepath.Join(aimDir, "profiles")
 	workDir := filepath.Join(profilesDir, "work", ".claude")
 	_ = os.MkdirAll(workDir, 0700)
-	_ = os.WriteFile(filepath.Join(workDir, ".credentials.json"), []byte(`{"token":"secret-token"}`), 0600)
+	_ = os.WriteFile(filepath.Join(workDir, ".credentials.json"), []byte(`{"claudeAiOauth":{"accessToken":"secret-token"}}`), 0600)
 
 	server := NewServer(store, profilesDir, "alice-node", 4319)
 	ts := httptest.NewServer(server.Handler())
 	defer ts.Close()
 
-	client := NewClient(4319)
+	client := NewClient(4319, nil)
 	client.baseURLOverride = ts.URL
 
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
@@ -116,7 +116,7 @@ func TestServerCodexCredentials(t *testing.T) {
 	ts := httptest.NewServer(server.Handler())
 	defer ts.Close()
 
-	client := NewClient(4319)
+	client := NewClient(4319, nil)
 	client.baseURLOverride = ts.URL
 
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
@@ -132,8 +132,8 @@ func TestServerCodexCredentials(t *testing.T) {
 	if _, ok := resp.Payload.Files[".codex/auth.json"]; !ok {
 		t.Errorf("expected .codex/auth.json in files, got: %+v", resp.Payload.Files)
 	}
-	if _, ok := resp.Payload.Files[".codex/config.toml"]; !ok {
-		t.Errorf("expected .codex/config.toml in files, got: %+v", resp.Payload.Files)
+	if _, ok := resp.Payload.Files[".codex/config.toml"]; ok {
+		t.Errorf("expected .codex/config.toml to stay with the lender, got: %+v", resp.Payload.Files)
 	}
 }
 
@@ -148,7 +148,7 @@ func TestServerGlobalModeOffEnforcement(t *testing.T) {
 	ts := httptest.NewServer(server.Handler())
 	defer ts.Close()
 
-	client := NewClient(4319)
+	client := NewClient(4319, nil)
 	client.baseURLOverride = ts.URL
 
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
@@ -254,6 +254,7 @@ func TestServerApproveRequiresLocalhost(t *testing.T) {
 	csrfReq := httptest.NewRequest("POST", "/api/share/approve", strings.NewReader(`{"request_id":"req_123"}`))
 	csrfReq.Header.Set("Content-Type", "text/plain")
 	csrfReq.RemoteAddr = "127.0.0.1:54321"
+	csrfReq.Host = "localhost:4319"
 	csrfW := httptest.NewRecorder()
 	server.Handler().ServeHTTP(csrfW, csrfReq)
 	if csrfW.Code != http.StatusForbidden {
@@ -265,6 +266,7 @@ func TestServerApproveRequiresLocalhost(t *testing.T) {
 	originReq.Header.Set("Content-Type", "application/json")
 	originReq.Header.Set("Origin", "https://malicious-website.com")
 	originReq.RemoteAddr = "127.0.0.1:54321"
+	originReq.Host = "localhost:4319"
 	originW := httptest.NewRecorder()
 	server.Handler().ServeHTTP(originW, originReq)
 	if originW.Code != http.StatusForbidden {
@@ -276,6 +278,7 @@ func TestServerApproveRequiresLocalhost(t *testing.T) {
 	sfsReq.Header.Set("Content-Type", "application/json")
 	sfsReq.Header.Set("Sec-Fetch-Site", "cross-site")
 	sfsReq.RemoteAddr = "127.0.0.1:54321"
+	sfsReq.Host = "localhost:4319"
 	sfsW := httptest.NewRecorder()
 	server.Handler().ServeHTTP(sfsW, sfsReq)
 	if sfsW.Code != http.StatusForbidden {
@@ -286,6 +289,7 @@ func TestServerApproveRequiresLocalhost(t *testing.T) {
 	localReq := httptest.NewRequest("POST", "/api/share/approve", strings.NewReader(`{"request_id":"req_123"}`))
 	localReq.Header.Set("Content-Type", "application/json")
 	localReq.RemoteAddr = "127.0.0.1:54321"
+	localReq.Host = "localhost:4319"
 	localW := httptest.NewRecorder()
 	server.Handler().ServeHTTP(localW, localReq)
 	// Not found (404) because req_123 doesn't exist, but NOT forbidden (403)!
@@ -303,13 +307,13 @@ func TestServerPollLeaseEndpoint(t *testing.T) {
 	profilesDir := filepath.Join(aimDir, "profiles")
 	workDir := filepath.Join(profilesDir, "work", ".claude")
 	_ = os.MkdirAll(workDir, 0700)
-	_ = os.WriteFile(filepath.Join(workDir, ".credentials.json"), []byte(`{"token":"secret-token"}`), 0600)
+	_ = os.WriteFile(filepath.Join(workDir, ".credentials.json"), []byte(`{"claudeAiOauth":{"accessToken":"secret-token"}}`), 0600)
 
 	server := NewServer(store, profilesDir, "alice-node", 4319)
 	ts := httptest.NewServer(server.Handler())
 	defer ts.Close()
 
-	client := NewClient(4319)
+	client := NewClient(4319, nil)
 	client.baseURLOverride = ts.URL
 
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
@@ -363,7 +367,7 @@ func TestServerDenyRequestRejectionDoesNotHideApproval(t *testing.T) {
 
 	profileDir := filepath.Join(profilesDir, "work", ".claude")
 	_ = os.MkdirAll(profileDir, 0700)
-	_ = os.WriteFile(filepath.Join(profileDir, ".credentials.json"), []byte(`{"session":"valid"}`), 0600)
+	_ = os.WriteFile(filepath.Join(profileDir, ".credentials.json"), []byte(`{"claudeAiOauth":{"accessToken":"valid"}}`), 0600)
 
 	_ = store.EnableProfile("work", "claude", false, 4*time.Hour)
 
@@ -371,7 +375,7 @@ func TestServerDenyRequestRejectionDoesNotHideApproval(t *testing.T) {
 	ts := httptest.NewServer(server.Handler())
 	defer ts.Close()
 
-	client := NewClient(0)
+	client := NewClient(0, nil)
 	client.baseURLOverride = ts.URL
 	ctx := context.Background()
 
@@ -392,7 +396,7 @@ func TestServerDenyRequestRejectionDoesNotHideApproval(t *testing.T) {
 	ts2 := httptest.NewServer(server2.Handler())
 	defer ts2.Close()
 
-	client2 := NewClient(0)
+	client2 := NewClient(0, nil)
 	client2.baseURLOverride = ts2.URL
 
 	// 4. Calling DenyRequest on already-approved request must fail
@@ -447,7 +451,7 @@ func TestPackageProfileCredentials_AgentScoping(t *testing.T) {
 
 	// Set up credentials for Claude, Codex, and Agy
 	_ = os.MkdirAll(filepath.Join(profDir, ".claude"), 0700)
-	_ = os.WriteFile(filepath.Join(profDir, ".claude", ".credentials.json"), []byte("claude-secret"), 0600)
+	_ = os.WriteFile(filepath.Join(profDir, ".claude", ".credentials.json"), []byte(`{"claudeAiOauth":{"accessToken":"claude-secret"}}`), 0600)
 
 	_ = os.MkdirAll(filepath.Join(profDir, ".codex"), 0700)
 	_ = os.WriteFile(filepath.Join(profDir, ".codex", "auth.json"), []byte("codex-secret"), 0600)
@@ -507,7 +511,7 @@ func TestServer_LeaseCryptographicSigning(t *testing.T) {
 	profilesDir := filepath.Join(aimDir, "profiles")
 	workDir := filepath.Join(profilesDir, "work", ".claude")
 	_ = os.MkdirAll(workDir, 0700)
-	_ = os.WriteFile(filepath.Join(workDir, ".credentials.json"), []byte(`{"token":"secret-token"}`), 0600)
+	_ = os.WriteFile(filepath.Join(workDir, ".credentials.json"), []byte(`{"claudeAiOauth":{"accessToken":"secret-token"}}`), 0600)
 
 	server := NewServer(store, profilesDir, "alice-node", 4319)
 	ts := httptest.NewServer(server.Handler())
@@ -519,7 +523,7 @@ func TestServer_LeaseCryptographicSigning(t *testing.T) {
 		t.Fatalf("expected 32-byte public key on server, got %d", len(pubKey))
 	}
 
-	client := NewClient(4319)
+	client := NewClient(4319, nil)
 	client.baseURLOverride = ts.URL
 
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
@@ -608,6 +612,7 @@ func TestServer_HandleNotifyRevoke_Security(t *testing.T) {
 	// 2. Unpinned lender key -> 403 Forbidden
 	reqUnpinned := httptest.NewRequest("POST", "/api/share/lease/revoke", strings.NewReader(`{"lease_id":"ls_revoke_sec_123"}`))
 	reqUnpinned.RemoteAddr = "127.0.0.1:54321"
+	reqUnpinned.Host = "localhost:4319"
 	wUnpinned := httptest.NewRecorder()
 	srv.handleNotifyRevoke(wUnpinned, reqUnpinned)
 	if wUnpinned.Code != http.StatusForbidden || !strings.Contains(wUnpinned.Body.String(), "not pinned") {
@@ -624,6 +629,7 @@ func TestServer_HandleNotifyRevoke_Security(t *testing.T) {
 	// 3. Missing signature -> 403 Forbidden
 	reqMissingSig := httptest.NewRequest("POST", "/api/share/lease/revoke", strings.NewReader(`{"lease_id":"ls_revoke_sec_123"}`))
 	reqMissingSig.RemoteAddr = "127.0.0.1:54321"
+	reqMissingSig.Host = "localhost:4319"
 	wMissingSig := httptest.NewRecorder()
 	srv.handleNotifyRevoke(wMissingSig, reqMissingSig)
 	if wMissingSig.Code != http.StatusForbidden || !strings.Contains(wMissingSig.Body.String(), "invalid or missing") {
@@ -633,6 +639,7 @@ func TestServer_HandleNotifyRevoke_Security(t *testing.T) {
 	// 4. Invalid / tampered signature -> 403 Forbidden
 	reqBadSig := httptest.NewRequest("POST", "/api/share/lease/revoke", strings.NewReader(`{"lease_id":"ls_revoke_sec_123","signature":"deadbeef1234"}`))
 	reqBadSig.RemoteAddr = "127.0.0.1:54321"
+	reqBadSig.Host = "localhost:4319"
 	wBadSig := httptest.NewRecorder()
 	srv.handleNotifyRevoke(wBadSig, reqBadSig)
 	if wBadSig.Code != http.StatusForbidden {
@@ -644,6 +651,7 @@ func TestServer_HandleNotifyRevoke_Security(t *testing.T) {
 	validBody := fmt.Sprintf(`{"lease_id":"%s","signature":"%s"}`, leaseID, validSig)
 	reqValid := httptest.NewRequest("POST", "/api/share/lease/revoke", strings.NewReader(validBody))
 	reqValid.RemoteAddr = "127.0.0.1:54321"
+	reqValid.Host = "localhost:4319"
 	wValid := httptest.NewRecorder()
 	srv.handleNotifyRevoke(wValid, reqValid)
 	if wValid.Code != http.StatusOK {
@@ -686,6 +694,7 @@ func TestServer_HandleNotifyRevoke_FailClosedWithoutStoreOrKnownLease(t *testing
 	srvNil := NewServer(nil, profilesDir, "borrower-host", 0)
 	req := httptest.NewRequestWithContext(context.Background(), http.MethodPost, "/api/share/lease/revoke", strings.NewReader(`{"lease_id":"ls_nil_store_123"}`))
 	req.RemoteAddr = "127.0.0.1:54321"
+	req.Host = "localhost:4319"
 	w := httptest.NewRecorder()
 	srvNil.handleNotifyRevoke(w, req)
 	if w.Code != http.StatusForbidden {
@@ -704,6 +713,7 @@ func TestServer_HandleNotifyRevoke_FailClosedWithoutStoreOrKnownLease(t *testing
 	srv := NewServer(store, profilesDir, "borrower-host", 0)
 	reqUnknown := httptest.NewRequestWithContext(context.Background(), http.MethodPost, "/api/share/lease/revoke", strings.NewReader(`{"lease_id":"ls_does_not_exist"}`))
 	reqUnknown.RemoteAddr = "127.0.0.1:54321"
+	reqUnknown.Host = "localhost:4319"
 	wUnknown := httptest.NewRecorder()
 	srv.handleNotifyRevoke(wUnknown, reqUnknown)
 	if wUnknown.Code != http.StatusForbidden {
@@ -724,7 +734,7 @@ func TestServer_HandleRequest_RespectsRequestedAgent(t *testing.T) {
 	if err := os.MkdirAll(filepath.Join(profDir, ".codex"), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(profDir, ".claude", ".credentials.json"), []byte(`{"claude":true}`), 0o600); err != nil {
+	if err := os.WriteFile(filepath.Join(profDir, ".claude", ".credentials.json"), []byte(`{"claudeAiOauth":{"accessToken":"claude-secret"}}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(filepath.Join(profDir, ".codex", "auth.json"), []byte(`{"codex":true}`), 0o600); err != nil {
@@ -743,6 +753,7 @@ func TestServer_HandleRequest_RespectsRequestedAgent(t *testing.T) {
 	req := httptest.NewRequestWithContext(context.Background(), http.MethodPost, "/api/share/request", strings.NewReader(body))
 	req.Header.Set("Content-Type", "application/json")
 	req.RemoteAddr = "127.0.0.1:50000"
+	req.Host = "localhost:4319"
 	w := httptest.NewRecorder()
 
 	srv.handleRequest(w, req)
@@ -818,6 +829,7 @@ func TestServer_HandlePing_DoesNotReflectHostHeader(t *testing.T) {
 	req := httptest.NewRequestWithContext(context.Background(), http.MethodGet, "/api/share/ping", nil)
 	req.Host = "198.51.100.77:9999"
 	req.RemoteAddr = "127.0.0.1:54321"
+	req.Host = "localhost:4319"
 	w := httptest.NewRecorder()
 	srv.handlePing(w, req)
 	if w.Code != http.StatusOK {
@@ -857,6 +869,7 @@ func TestServer_HandlePoll_EvictsRevokedApprovedResult(t *testing.T) {
 
 	req := httptest.NewRequestWithContext(context.Background(), http.MethodGet, "/api/share/poll?request_id="+reqID, nil)
 	req.RemoteAddr = "127.0.0.1:50001"
+	req.Host = "localhost:4319"
 	w := httptest.NewRecorder()
 	srv.handlePoll(w, req)
 
@@ -1056,6 +1069,7 @@ func TestServer_HandleLeaseStatus_And_HandleCancel(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			req := httptest.NewRequestWithContext(context.Background(), http.MethodGet, "/api/share/lease/status?lease_id="+tc.leaseID, nil)
 			req.RemoteAddr = "127.0.0.1:50000"
+			req.Host = "localhost:4319"
 			w := httptest.NewRecorder()
 			srv.handleLeaseStatus(w, req)
 			if w.Code != http.StatusOK {
@@ -1093,6 +1107,7 @@ func TestServer_HandleLeaseStatus_And_HandleCancel(t *testing.T) {
 	}
 	reqCancel := httptest.NewRequestWithContext(context.Background(), http.MethodPost, "/api/share/cancel", strings.NewReader(`{"request_id":"req_cancel_ok"}`))
 	reqCancel.RemoteAddr = "127.0.0.1:50000"
+	reqCancel.Host = "localhost:4319"
 	wCancel := httptest.NewRecorder()
 	srv.handleCancel(wCancel, reqCancel)
 	if wCancel.Code != http.StatusOK || !strings.Contains(wCancel.Body.String(), `"ok":true`) {

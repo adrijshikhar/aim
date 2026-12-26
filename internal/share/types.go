@@ -27,6 +27,9 @@ type PeerInfo struct {
 	Profiles       []string              `json:"profiles"`
 	SharedProfiles []SharedProfileConfig `json:"shared_profiles,omitempty"`
 	PublicKey      ed25519.PublicKey     `json:"public_key,omitempty"`
+	// Addresses are the names and IPs the user typed to add this peer. The fields above, apart from VPNIP, are
+	// what the peer says about itself.
+	Addresses []string `json:"addresses,omitempty"`
 }
 
 type peerInfoWire struct {
@@ -38,6 +41,7 @@ type peerInfoWire struct {
 	Profiles       []string              `json:"profiles"`
 	SharedProfiles []SharedProfileConfig `json:"shared_profiles,omitempty"`
 	PublicKey      string                `json:"public_key,omitempty"`
+	Addresses      []string              `json:"addresses,omitempty"`
 }
 
 func (p PeerInfo) MarshalJSON() ([]byte, error) {
@@ -54,6 +58,7 @@ func (p PeerInfo) MarshalJSON() ([]byte, error) {
 		Profiles:       p.Profiles,
 		SharedProfiles: p.SharedProfiles,
 		PublicKey:      pubKeyHex,
+		Addresses:      p.Addresses,
 	})
 }
 
@@ -67,6 +72,7 @@ func (p *PeerInfo) UnmarshalJSON(data []byte) error {
 		Profiles       []string              `json:"profiles"`
 		SharedProfiles []SharedProfileConfig `json:"shared_profiles,omitempty"`
 		RawPubKey      any                   `json:"public_key,omitempty"`
+		Addresses      []string              `json:"addresses,omitempty"`
 	}
 	var raw rawPeer
 	if err := json.Unmarshal(data, &raw); err != nil {
@@ -79,6 +85,7 @@ func (p *PeerInfo) UnmarshalJSON(data []byte) error {
 	p.LastSeen = raw.LastSeen
 	p.Profiles = raw.Profiles
 	p.SharedProfiles = raw.SharedProfiles
+	p.Addresses = raw.Addresses
 	p.PublicKey = nil
 
 	if raw.RawPubKey != nil {

@@ -1,9 +1,7 @@
 package share
 
 import (
-	"bytes"
 	"context"
-	"crypto/ed25519"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -189,77 +187,6 @@ func (s *ShareStore) saveSharesLocked(configs []SharedProfileConfig) error {
 	return merge.AtomicWrite(s.shareFile, data, 0o600)
 }
 
-func (s *ShareStore) SavePeer(peer PeerInfo) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	peers := s.loadPeersLocked()
-	found := false
-	peerHost := stripPortAndZone(peer.VPNIP)
-	for i := range peers {
-		match := false
-		if peer.ID != "" && peers[i].ID == peer.ID {
-			match = true
-		} else if peer.HostName != "" && strings.EqualFold(peers[i].HostName, peer.HostName) {
-			match = true
-		} else if peer.VPNIP != "" && (peers[i].VPNIP == peer.VPNIP || (peerHost != "" && strings.EqualFold(stripPortAndZone(peers[i].VPNIP), peerHost))) {
-			match = true
-		}
-		if match {
-			if len(peers[i].PublicKey) == ed25519.PublicKeySize && len(peer.PublicKey) > 0 {
-				if !bytes.Equal(peers[i].PublicKey, peer.PublicKey) {
-					return fmt.Errorf("security alert: public key for peer %s has changed (possible MITM attack)", peer.ID)
-				}
-			}
-			// If existing peer had a pinned public key but new incoming update is missing it, preserve the pinned key
-			if len(peer.PublicKey) == 0 && len(peers[i].PublicKey) == ed25519.PublicKeySize {
-				peer.PublicKey = peers[i].PublicKey
-			}
-			peers[i] = peer
-			found = true
-			break
-		}
-	}
-	if !found {
-		peers = append(peers, peer)
-	}
-
-	_ = os.MkdirAll(s.aimDir, 0o700)
-	data, err := json.MarshalIndent(peers, "", "  ")
-	if err != nil {
-		return err
-	}
-	return merge.AtomicWrite(s.peerFile, data, 0o600)
-}
-
-func (s *ShareStore) DeletePeer(target string) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	targetHost := stripPortAndZone(target)
-	peers := s.loadPeersLocked()
-	var next []PeerInfo
-	for _, p := range peers {
-		if p.VPNIP == target || p.HostName == target || p.ID == target || (targetHost != "" && strings.EqualFold(stripPortAndZone(p.VPNIP), targetHost)) {
-			continue
-		}
-		next = append(next, p)
-	}
-
-	_ = os.MkdirAll(s.aimDir, 0o700)
-	data, err := json.MarshalIndent(next, "", "  ")
-	if err != nil {
-		return err
-	}
-	return merge.AtomicWrite(s.peerFile, data, 0o600)
-}
-
-func (s *ShareStore) GetPeers() []PeerInfo {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	return s.loadPeersLocked()
-}
-
 func (s *ShareStore) GetGlobalMode() string {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
@@ -289,16 +216,6 @@ func (s *ShareStore) SetGlobalMode(mode string) error {
 		return err
 	}
 	return merge.AtomicWrite(target, data, 0o600)
-}
-
-func (s *ShareStore) loadPeersLocked() []PeerInfo {
-	data, err := os.ReadFile(s.peerFile)
-	if err != nil {
-		return []PeerInfo{}
-	}
-	peers := make([]PeerInfo, 0)
-	_ = json.Unmarshal(data, &peers)
-	return peers
 }
 
 func (s *ShareStore) SaveGrantedLease(lease GrantedLease) error {

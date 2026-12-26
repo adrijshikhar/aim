@@ -1,0 +1,101 @@
+package share
+
+import (
+	"cmp"
+	"context"
+	"crypto/ed25519"
+	"errors"
+	"fmt"
+	"slices"
+	"strings"
+	"time"
+)
+
+// unreachableError reports that no peer answered, as opposed to a peer that answered with a refusal.
+type unreachableError struct {
+	host  string
+	cause error
+}
+
+func (e *unreachableError) Error() string {
+	return fmt.Sprintf("could not reach %s: %v", e.host, e.cause)
+}
+func (e *unreachableError) Unwrap() error { return e.cause }
+
+// errUnavailable marks an answer that says nothing about the question, such as 503 Service Unavailable.
+var errUnavailable = errors.New("peer unavailable")
+
+// AskPeer calls ask with one address after another of the peer that name stands for, until the peer answers. It also
+// returns the address that worked. A saved address can belong to another machine by now, so a wrong key there leaves
+// the next address to try, but it is what AskPeer reports when none of them works.
+func AskPeer[T any](ctx context.Context, peers PeerSource, name string, timeout time.Duration, ask func(ctx context.Context, address string) (T, error)) (T, string, error) {
+	var none T
+	var failure error
+	for _, address := range peerAddresses(peers, name) {
+		askCtx, cancel := context.WithTimeout(ctx, timeout)
+		answer, err := ask(askCtx, address)
+		cancel()
+		if err == nil {
+			return answer, address, nil
+		}
+		_, unreachable := errors.AsType[*unreachableError](err)
+		staleAddress := errors.Is(err, ErrPeerKeyMismatch) && address != name
+		if !unreachable && !staleAddress && !errors.Is(err, errUnavailable) {
+			return none, "", err
+		}
+		if failure == nil || staleAddress && !errors.Is(failure, ErrPeerKeyMismatch) {
+			failure = err
+		}
+		if ctx.Err() != nil {
+			break
+		}
+	}
+	return none, "", failure
+}
+
+// peerAddresses lists where the peer that name stands for can be reached, the most likely address first. An address
+// that by the saved peers belongs to somebody else is left out: a peer can claim any host name.
+func peerAddresses(peers PeerSource, name string) []string {
+	var addresses []string
+	add := func(address string) {
+		if address != "" && !slices.ContainsFunc(addresses, func(a string) bool { return strings.EqualFold(peerName(a), peerName(address)) }) {
+			addresses = append(addresses, address)
+		}
+	}
+
+	peer, err := pinnedPeer(peers, name)
+	// Without a saved key there is one address at most to ask, and the error about it should show the user's own words.
+	if err != nil || strings.Contains(name, ":") || peer.addedAs(name) {
+		add(name)
+	}
+	if err == nil {
+		for _, address := range append([]string{peer.VPNIP, peer.HostName}, peer.Addresses...) {
+			if owner, err := pinnedPeer(peers, address); err == nil && owner.PublicKey.Equal(peer.PublicKey) {
+				add(address)
+			}
+		}
+	}
+	for _, address := range slices.Clone(addresses) {
+		if !strings.ContainsAny(address, ".:") {
+			add(address + ".local") // zero-conf mDNS
+		}
+	}
+	return addresses
+}
+
+// Lender returns the name and the saved key of the peer that lent this lease. The key is nil when none is saved.
+func (m *LeaseMeta) Lender(peers PeerSource) (string, ed25519.PublicKey) {
+	// The name the user borrowed under comes first: the key saved for it is the one the lease was accepted with.
+	return KnownPeer(peers, m.SourcePeer, m.LenderNodeID)
+}
+
+// KnownPeer returns the first of names that a key is saved for, and that key. Without one it returns the first name
+// that is not empty, and no key.
+func KnownPeer(peers PeerSource, names ...string) (string, ed25519.PublicKey) {
+	for _, name := range names {
+		if peer, err := pinnedPeer(peers, name); err == nil {
+			return name, peer.PublicKey
+		}
+	}
+	return cmp.Or(names...), nil
+}

@@ -494,7 +494,7 @@ func TestP2PGuard_MA5_InChatMCPExtension(t *testing.T) {
 	defer mockServer.Close()
 
 	server := mcp.NewShareMCPServer(tempDir, profilesDir, profName)
-	client := share.NewClient(4319)
+	client := share.NewClient(4319, nil)
 	client.SetBaseURLOverride(mockServer.URL)
 	server.SetClient(client)
 

@@ -122,19 +122,8 @@ func (m *LeaseManager) InstallLease(sourcePeer, profileName string, resp *LeaseR
 		}
 	}
 
-	allowedCredentialFiles := map[string]bool{
-		".claude/.credentials.json":                           true,
-		".claude/auth.json":                                   true,
-		".claude.json":                                        true,
-		".claude/.claude.json":                                true,
-		".codex/auth.json":                                    true,
-		".codex/config.toml":                                  true,
-		".config/codex/auth.json":                             true,
-		".gemini/antigravity-cli/antigravity-oauth-token":     true,
-		".gemini/antigravity-cli/config.json":                 true,
-		".config/gcloud/application_default_credentials.json": true,
-		".gemini/gemini-oauth-token":                          true,
-		".gemini/oauth.json":                                  true,
+	if err := validateLeaseAgents(resp); err != nil {
+		return "", fmt.Errorf("lease rejected: lender %q sent %w", sourcePeer, err)
 	}
 
 	type stagedFile struct {
@@ -142,8 +131,10 @@ func (m *LeaseManager) InstallLease(sourcePeer, profileName string, resp *LeaseR
 		content []byte
 	}
 	var staged []stagedFile
+	kept := make(map[string]string)
 
-	// Validate all payload files before modifying disk or creating directories
+	// Validate and filter all payload files before modifying disk or creating directories. The lender filters
+	// too, but it is not trusted to: a planted config could make the borrower's agent run a command.
 	if resp.Payload != nil && resp.Payload.Files != nil {
 		for relPath, b64 := range resp.Payload.Files {
 			cleanRel := filepath.Clean(relPath)
@@ -151,7 +142,7 @@ func (m *LeaseManager) InstallLease(sourcePeer, profileName string, resp *LeaseR
 				return "", fmt.Errorf("illegal relative path in payload: %s", relPath)
 			}
 			slashRel := filepath.ToSlash(cleanRel)
-			if !allowedCredentialFiles[slashRel] {
+			if _, known := payloadRules[slashRel]; !known {
 				return "", fmt.Errorf("disallowed credential path in payload: %s", relPath)
 			}
 
@@ -164,38 +155,19 @@ func (m *LeaseManager) InstallLease(sourcePeer, profileName string, resp *LeaseR
 			if err != nil {
 				return "", fmt.Errorf("invalid base64 encoding in file %s: %w", relPath, err)
 			}
-			staged = append(staged, stagedFile{relPath: slashRel, content: decoded})
+			content, err := sanitizePayloadFile(slashRel, decoded)
+			if err != nil {
+				return "", fmt.Errorf("lease rejected: lender %q sent an unusable file: %w", sourcePeer, err)
+			}
+			if len(content) == 0 {
+				continue
+			}
+			staged = append(staged, stagedFile{relPath: slashRel, content: content})
+			kept[slashRel] = b64
 		}
 	}
 
-	detectedAgents := make([]string, 0)
-	seenAgent := make(map[string]bool)
-	if resp.Agent != "" {
-		detectedAgents = append(detectedAgents, resp.Agent)
-		seenAgent[resp.Agent] = true
-	}
-	for _, a := range resp.Agents {
-		if !seenAgent[a] {
-			detectedAgents = append(detectedAgents, a)
-			seenAgent[a] = true
-		}
-	}
-	for _, sf := range staged {
-		slash := sf.relPath
-		if strings.HasPrefix(slash, ".claude") && !seenAgent["claude"] {
-			detectedAgents = append(detectedAgents, "claude")
-			seenAgent["claude"] = true
-		} else if strings.HasPrefix(slash, ".codex") && !seenAgent["codex"] {
-			detectedAgents = append(detectedAgents, "codex")
-			seenAgent["codex"] = true
-		} else if strings.HasPrefix(slash, ".gemini/antigravity") && !seenAgent["agy"] {
-			detectedAgents = append(detectedAgents, "agy")
-			seenAgent["agy"] = true
-		} else if strings.HasPrefix(slash, ".gemini") && !seenAgent["gemini"] {
-			detectedAgents = append(detectedAgents, "gemini")
-			seenAgent["gemini"] = true
-		}
-	}
+	detectedAgents := leasedAgents(resp, kept)
 
 	lenderNodeID := resp.LenderNodeID
 	if lenderNodeID == "" {
@@ -213,13 +185,10 @@ func (m *LeaseManager) InstallLease(sourcePeer, profileName string, resp *LeaseR
 	}
 	var matchedPeer *PeerInfo
 	if store != nil {
-		for _, p := range store.GetPeers() {
-			if peerMatchesIdentifier(p, sourcePeer) {
-				cp := p
-				matchedPeer = &cp
-				if len(p.PublicKey) == ed25519.PublicKeySize {
-					break
-				}
+		for _, p := range matchingPeers(store.GetPeers(), sourcePeer) {
+			matchedPeer = &p
+			if len(p.PublicKey) == ed25519.PublicKeySize {
+				break
 			}
 		}
 		if closeStore {
@@ -490,23 +459,52 @@ func (m *LeaseManager) ScrubCredentials(targetDir string) error {
 	}
 	var errs []error
 	for _, rel := range credentialFiles {
-		p := filepath.Join(targetDir, filepath.FromSlash(rel))
-		fi, err := os.Stat(p)
+		if err := scrubLentFile(targetDir, rel); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	return errors.Join(errs...)
+}
+
+// scrubLentFile zeroes and removes one file of a leased profile. Launching an agent links parts of the profile,
+// such as .config, to the borrower's own home: nothing behind such a link is touched, and of a linked file only
+// the link goes.
+func scrubLentFile(targetDir, rel string) error {
+	parts := strings.Split(rel, "/")
+	p := targetDir
+	for _, dir := range parts[:len(parts)-1] {
+		p = filepath.Join(p, dir)
+		fi, err := os.Lstat(p)
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
 		if err != nil {
-			if !errors.Is(err, os.ErrNotExist) {
-				errs = append(errs, fmt.Errorf("stat %s: %w", rel, err))
-			}
-			continue
+			return fmt.Errorf("stat %s: %w", rel, err)
 		}
-		if fi.IsDir() {
-			continue
+		if !fi.IsDir() {
+			return nil
 		}
+	}
+
+	p = filepath.Join(p, parts[len(parts)-1])
+	fi, err := os.Lstat(p)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("stat %s: %w", rel, err)
+	}
+	if fi.IsDir() {
+		return nil
+	}
+	var errs []error
+	if fi.Mode().IsRegular() {
 		if err := os.WriteFile(p, make([]byte, fi.Size()), 0o600); err != nil {
 			errs = append(errs, fmt.Errorf("zero %s: %w", rel, err))
 		}
-		if err := os.Remove(p); err != nil && !errors.Is(err, os.ErrNotExist) {
-			errs = append(errs, fmt.Errorf("remove %s: %w", rel, err))
-		}
+	}
+	if err := os.Remove(p); err != nil && !errors.Is(err, os.ErrNotExist) {
+		errs = append(errs, fmt.Errorf("remove %s: %w", rel, err))
 	}
 	return errors.Join(errs...)
 }
@@ -723,11 +721,9 @@ func (m *LeaseManager) NotifyHostLeaseReleased(sourcePeer, leaseID string) {
 		if closeStore {
 			defer func() { _ = store.Close() }()
 		}
-		for _, p := range store.GetPeers() {
-			if peerMatchesIdentifier(p, sourcePeer) {
-				if p.VPNIP != "" && p.VPNIP != sourcePeer {
-					targets = append(targets, p.VPNIP)
-				}
+		for _, p := range matchingPeers(store.GetPeers(), sourcePeer) {
+			if p.VPNIP != "" && p.VPNIP != sourcePeer {
+				targets = append(targets, p.VPNIP)
 			}
 		}
 		if !strings.Contains(sourcePeer, ".") {

@@ -4,7 +4,6 @@ import (
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
-	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -17,8 +16,6 @@ import (
 	"strings"
 	"sync"
 	"time"
-
-	"github.com/aim-cli/aim/internal/profile"
 )
 
 var (
@@ -36,6 +33,7 @@ type Server struct {
 	srvMu           sync.Mutex
 	httpServer      *http.Server
 	listener        net.Listener
+	closed          bool
 	pendingMu       sync.Mutex
 	approveMu       sync.Mutex
 	pending         map[string]*pendingRequest
@@ -101,7 +99,20 @@ func (s *Server) SetKeypair(pub ed25519.PublicKey, priv ed25519.PrivateKey) {
 }
 
 func (s *Server) Handler() http.Handler {
-	return s.mux
+	return refuseForeignHostNames(s.mux)
+}
+
+// refuseForeignHostNames stops DNS rebinding: a web page that points its own host name at 127.0.0.1 can talk to
+// this server from the user's browser and would pass for a local program, but its Host header still names the
+// page. TLS needs no such check, because a browser does not accept this server's self-signed certificate.
+func refuseForeignHostNames(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.TLS == nil && isLocalhost(r) && !isLoopbackHost((&url.URL{Host: r.Host}).Hostname()) {
+			http.Error(w, "forbidden: local requests must address localhost", http.StatusForbidden)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
 }
 
 func (s *Server) SetListener(ln net.Listener) {
@@ -110,19 +121,30 @@ func (s *Server) SetListener(ln net.Listener) {
 	s.listener = ln
 }
 
+// Serve accepts TLS and plain HTTP on ln until Shutdown or Close. It returns
+// http.ErrServerClosed at once if the server was stopped before.
 func (s *Server) Serve(ln net.Listener) error {
 	hs := &http.Server{
-		Handler:           s.mux,
+		Handler:           s.Handler(),
 		ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout:       15 * time.Second,
 		WriteTimeout:      15 * time.Second,
 		IdleTimeout:       60 * time.Second,
+		ErrorLog:          s.errorLog(),
 	}
 	s.srvMu.Lock()
+	if s.closed {
+		s.srvMu.Unlock()
+		_ = ln.Close()
+		return http.ErrServerClosed
+	}
 	s.listener = ln
 	s.httpServer = hs
 	s.srvMu.Unlock()
-	return hs.Serve(ln)
+
+	dual := newDualListener(ln, s.tlsConfig(), firstByteTimeout)
+	defer func() { _ = dual.Close() }()
+	return hs.Serve(dual)
 }
 
 func (s *Server) Start(addr string) error {
@@ -135,6 +157,7 @@ func (s *Server) Start(addr string) error {
 
 func (s *Server) Shutdown(ctx context.Context) error {
 	s.srvMu.Lock()
+	s.closed = true
 	hs := s.httpServer
 	s.srvMu.Unlock()
 	if hs != nil {
@@ -145,6 +168,7 @@ func (s *Server) Shutdown(ctx context.Context) error {
 
 func (s *Server) Close() error {
 	s.srvMu.Lock()
+	s.closed = true
 	hs := s.httpServer
 	ln := s.listener
 	s.srvMu.Unlock()
@@ -406,6 +430,9 @@ func (s *Server) handleListProfiles(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleRequest(w http.ResponseWriter, r *http.Request) {
+	if refusePlainRemote(w, r) {
+		return
+	}
 	if r.Method != http.MethodPost {
 		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
 		return
@@ -595,6 +622,9 @@ func (s *Server) handlePending(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handlePoll(w http.ResponseWriter, r *http.Request) {
+	if refusePlainRemote(w, r) {
+		return
+	}
 	if r.Method != http.MethodGet {
 		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
 		return
@@ -942,16 +972,6 @@ func (s *Server) findLeaseMetaByID(mgr *LeaseManager, leaseID string) (*LeaseMet
 	return nil, http.StatusForbidden, "Forbidden: unknown lease ID"
 }
 
-func (s *Server) findPinnedPeerPublicKey(lenderID string) (ed25519.PublicKey, bool) {
-	for _, p := range s.store.GetPeers() {
-		if (p.ID == lenderID || strings.EqualFold(p.HostName, lenderID) || p.VPNIP == lenderID) &&
-			len(p.PublicKey) == ed25519.PublicKeySize {
-			return p.PublicKey, true
-		}
-	}
-	return nil, false
-}
-
 func (s *Server) verifyRevocationRequest(mgr *LeaseManager, leaseID, signature string) (int, string) {
 	meta, status, msg := s.findLeaseMetaByID(mgr, leaseID)
 	if status != 0 {
@@ -964,8 +984,8 @@ func (s *Server) verifyRevocationRequest(mgr *LeaseManager, leaseID, signature s
 	if lenderID == "" {
 		return http.StatusForbidden, "Forbidden: lender identity missing from lease metadata"
 	}
-	pinnedPubKey, ok := s.findPinnedPeerPublicKey(lenderID)
-	if !ok {
+	_, pinnedPubKey := meta.Lender(s.store)
+	if pinnedPubKey == nil {
 		return http.StatusForbidden, "Forbidden: lender public key is not pinned in peers.json"
 	}
 	if signature == "" || !VerifyRevocationSignature(pinnedPubKey, leaseID, lenderID, signature) {
@@ -1373,150 +1393,6 @@ func (s *Server) DenyRequest(reqID string) error {
 
 func (s *Server) packageCredentials(profileName, agent string) (*SharePayload, error) {
 	return PackageProfileCredentials(s.profilesDir, profileName, agent)
-}
-
-// PackageProfileCredentials extracts relevant agent credentials for the specified profile.
-// If the profile contains multiple agent credentials, all available agent credentials are packaged
-// so the borrower can run any of the configured agent engines.
-func PackageProfileCredentials(profilesDir, profileName, agent string) (*SharePayload, error) {
-	cleanProfilesRoot := filepath.Clean(profilesDir)
-	cleanProfDir := filepath.Clean(filepath.Join(profilesDir, profileName))
-	if !strings.HasPrefix(cleanProfDir, cleanProfilesRoot+string(filepath.Separator)) {
-		return nil, fmt.Errorf("invalid profile name %q: path traversal", profileName)
-	}
-	profDir := cleanProfDir
-	files := make(map[string]string)
-
-	packageAgent := func(ag string) {
-		switch ag {
-		case "claude":
-			for _, rel := range []string{
-				".claude/.credentials.json",
-				".claude/auth.json",
-				".claude.json",
-				".claude/.claude.json",
-			} {
-				p := filepath.Join(profDir, filepath.FromSlash(rel))
-				if data, err := os.ReadFile(p); err == nil && len(data) > 0 {
-					files[rel] = base64.StdEncoding.EncodeToString(data)
-				}
-			}
-			// If credentials are not on disk, read exclusively from the selected profile's scoped Keychain service
-			if _, hasCreds := files[".claude/.credentials.json"]; !hasCreds {
-				claudeDir := filepath.Join(profDir, ".claude")
-				if tokData := profile.ReadScopedClaudeKeychainCredentials(claudeDir); len(tokData) > 0 {
-					files[".claude/.credentials.json"] = base64.StdEncoding.EncodeToString(tokData)
-				}
-			}
-		case "codex":
-			for _, rel := range []string{
-				".codex/auth.json",
-				".codex/config.toml",
-				".config/codex/auth.json",
-			} {
-				p := filepath.Join(profDir, filepath.FromSlash(rel))
-				if data, err := os.ReadFile(p); err == nil && len(data) > 0 {
-					files[rel] = base64.StdEncoding.EncodeToString(data)
-				}
-			}
-		case "agy":
-			for _, rel := range []string{
-				".gemini/antigravity-cli/antigravity-oauth-token",
-				".gemini/antigravity-cli/config.json",
-				".config/gcloud/application_default_credentials.json",
-			} {
-				p := filepath.Join(profDir, filepath.FromSlash(rel))
-				if data, err := os.ReadFile(p); err == nil && len(data) > 0 {
-					files[rel] = base64.StdEncoding.EncodeToString(data)
-				}
-			}
-		case "gemini":
-			for _, rel := range []string{
-				".gemini/gemini-oauth-token",
-				".gemini/oauth.json",
-			} {
-				p := filepath.Join(profDir, filepath.FromSlash(rel))
-				if data, err := os.ReadFile(p); err == nil && len(data) > 0 {
-					files[rel] = base64.StdEncoding.EncodeToString(data)
-				}
-			}
-		}
-	}
-
-	if agent != "" && agent != "all" {
-		packageAgent(agent)
-	} else {
-		// Package all available agent credentials if agent is "all" or unspecified
-		for _, candidate := range []string{"claude", "codex", "agy", "gemini"} {
-			packageAgent(candidate)
-		}
-	}
-
-	if len(files) == 0 {
-		return nil, fmt.Errorf("no credentials found for profile %q (agent %s)", profileName, agent)
-	}
-
-	return &SharePayload{Files: files}, nil
-}
-
-// DetectAgentsInFiles determines which agent adapters have valid credential files in the payload map.
-func DetectAgentsInFiles(files map[string]string) []string {
-	detected := make([]string, 0)
-	seen := make(map[string]bool)
-	for rel := range files {
-		slash := filepath.ToSlash(rel)
-		if strings.HasPrefix(slash, ".claude") && !seen["claude"] {
-			detected = append(detected, "claude")
-			seen["claude"] = true
-		} else if strings.HasPrefix(slash, ".codex") && !seen["codex"] {
-			detected = append(detected, "codex")
-			seen["codex"] = true
-		} else if strings.HasPrefix(slash, ".gemini/antigravity") && !seen["agy"] {
-			detected = append(detected, "agy")
-			seen["agy"] = true
-		} else if strings.HasPrefix(slash, ".gemini") && !seen["gemini"] {
-			detected = append(detected, "gemini")
-			seen["gemini"] = true
-		}
-	}
-	return detected
-}
-
-func (s *Server) populateProfileAgents(p *SharedProfileConfig) {
-	if len(p.Agents) > 0 {
-		return
-	}
-	seen := make(map[string]bool)
-	var agents []string
-	if p.Agent != "" {
-		agents = append(agents, p.Agent)
-		seen[p.Agent] = true
-	}
-	if s.profilesDir != "" {
-		profDir := filepath.Join(s.profilesDir, p.Name)
-		checkAgent := func(ag string, paths ...string) {
-			if seen[ag] {
-				return
-			}
-			for _, rel := range paths {
-				if _, err := os.Stat(filepath.Join(profDir, rel)); err == nil {
-					agents = append(agents, ag)
-					seen[ag] = true
-					break
-				}
-			}
-		}
-		checkAgent("claude", ".claude/.credentials.json", ".claude/auth.json", ".claude.json")
-		checkAgent("codex", ".codex/auth.json", ".codex/config.toml", ".config/codex/auth.json")
-		checkAgent("agy", ".gemini/antigravity-cli/antigravity-oauth-token", ".gemini/antigravity-cli/config.json")
-		checkAgent("gemini", ".gemini/gemini-oauth-token", ".gemini/oauth.json")
-	}
-	if len(agents) > 0 {
-		p.Agents = agents
-		if p.Agent == "" {
-			p.Agent = agents[0]
-		}
-	}
 }
 
 // GenerateID produces a unique prefixed identifier with 128-bit cryptographic random bytes.

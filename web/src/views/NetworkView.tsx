@@ -41,6 +41,7 @@ import {
   pollShareRequest,
   ShareStatusDTO,
   PeerInfoDTO,
+  AddedPeerDTO,
   ProfileDTO,
   ActiveLeaseDTO,
   SchedulePolicyDTO,
@@ -326,6 +327,7 @@ export function NetworkView({ profiles = [] }: NetworkViewProps) {
 
   // Connect Peer Modal state
   const [isConnectOpen, setIsConnectOpen] = React.useState(false);
+  const [addedPeer, setAddedPeer] = React.useState<AddedPeerDTO | null>(null);
   const [addHost, setAddHost] = React.useState('');
   const [isAdding, setIsAdding] = React.useState(false);
 
@@ -816,11 +818,11 @@ export function NetworkView({ profiles = [] }: NetworkViewProps) {
       const peer = await addSharePeer(addHost.trim());
       toast({
         title: 'Teammate Connected',
-        description: `Verified ${peer.hostname} (${peer.profiles?.length || 0} shared profiles)`,
+        description: `Added ${peer.hostname} (${peer.profiles?.length || 0} shared profiles)`,
         variant: 'success',
       });
       setAddHost('');
-      setIsConnectOpen(false);
+      setAddedPeer(peer);
       await loadStatus();
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : 'Could not reach teammate';
@@ -3110,8 +3112,54 @@ export function NetworkView({ profiles = [] }: NetworkViewProps) {
       </Tabs>
 
       {/* Connect Peer Dialog Modal */}
-      <Dialog open={isConnectOpen} onOpenChange={setIsConnectOpen}>
+      <Dialog
+        open={isConnectOpen}
+        onOpenChange={(open) => {
+          setIsConnectOpen(open);
+          if (!open) setAddedPeer(null);
+        }}
+      >
         <DialogContent className="max-w-md bg-[#111111] border-[#262626] text-[#ededed] p-6 shadow-2xl rounded-geist">
+          {addedPeer ? (
+            <>
+              <DialogHeader className="space-y-1 pb-3 border-b border-[#222222] pr-6">
+                <div className="flex items-center gap-2">
+                  <Laptop className="h-4 w-4 text-[#61afef]" />
+                  <DialogTitle className="text-base font-semibold text-[#ededed]">
+                    {addedPeer.fingerprint ? 'Compare the Key Fingerprint' : 'No Identity Key'}
+                  </DialogTitle>
+                </div>
+                <DialogDescription className="text-xs text-[#888888]">
+                  {addedPeer.fingerprint
+                    ? `This is the key of the machine that answered as ${addedPeer.hostname}. Ask your teammate, in person or by phone, for what "aim share status" shows on their machine.`
+                    : `${addedPeer.hostname} sent no identity key, so you cannot borrow from it. Your teammate needs to run "aim update"; then add them again.`}
+                </DialogDescription>
+              </DialogHeader>
+              {addedPeer.fingerprint && (
+                <div className="py-4 space-y-3">
+                  <code className="block break-all p-2 text-xs font-mono bg-[#141414] border border-[#262626] rounded-geist text-foreground">
+                    {addedPeer.fingerprint}
+                  </code>
+                  <p className="text-xs text-muted-foreground">
+                    If it differs, another machine may have answered. Run <code>aim share peer rm {addedPeer.vpn_ip || addedPeer.hostname}</code> and do not borrow from it.
+                  </p>
+                </div>
+              )}
+              <DialogFooter className="pt-2 border-t border-[#222222]">
+                <Button
+                  type="button"
+                  size="sm"
+                  onClick={() => {
+                    setIsConnectOpen(false);
+                    setAddedPeer(null);
+                  }}
+                  className="rounded-geist text-xs bg-foreground text-background hover:bg-foreground/90 font-medium"
+                >
+                  Done
+                </Button>
+              </DialogFooter>
+            </>
+          ) : (
           <form onSubmit={handleAddPeer}>
             <DialogHeader className="space-y-1 pb-3 border-b border-[#222222] pr-6">
               <div className="flex items-center gap-2">
@@ -3164,6 +3212,7 @@ export function NetworkView({ profiles = [] }: NetworkViewProps) {
               </Button>
             </DialogFooter>
           </form>
+          )}
         </DialogContent>
       </Dialog>
 

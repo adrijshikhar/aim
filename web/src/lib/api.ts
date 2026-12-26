@@ -649,13 +649,17 @@ export async function toggleShareProfile(payload: {
   return handleResponse<{ ok: boolean; enabled: boolean }>(res);
 }
 
-export async function addSharePeer(host: string): Promise<PeerInfoDTO> {
+export interface AddedPeerDTO extends PeerInfoDTO {
+  fingerprint: string;
+}
+
+export async function addSharePeer(host: string): Promise<AddedPeerDTO> {
   const res = await fetch(`${BASE_URL}/share/peers`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ host }),
   });
-  return handleResponse<PeerInfoDTO>(res);
+  return handleResponse<AddedPeerDTO>(res);
 }
 
 export async function requestShareLease(payload: {

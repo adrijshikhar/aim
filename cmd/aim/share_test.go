@@ -157,7 +157,7 @@ func TestShareRenewCommand_WithMockServer(t *testing.T) {
 				ExpiresAt:    renewExp,
 				Payload: &share.SharePayload{
 					Files: map[string]string{
-						".claude/.credentials.json": base64.StdEncoding.EncodeToString([]byte(`{"token":"secret-renewed"}`)),
+						".claude/.credentials.json": base64.StdEncoding.EncodeToString([]byte(`{"claudeAiOauth":{"accessToken":"secret-renewed"}}`)),
 					},
 				},
 			})
@@ -180,7 +180,7 @@ func TestShareRenewCommand_WithMockServer(t *testing.T) {
 				ExpiresAt:    pollExp,
 				Payload: &share.SharePayload{
 					Files: map[string]string{
-						".claude/.credentials.json": base64.StdEncoding.EncodeToString([]byte(`{"token":"secret-polled"}`)),
+						".claude/.credentials.json": base64.StdEncoding.EncodeToString([]byte(`{"claudeAiOauth":{"accessToken":"secret-polled"}}`)),
 					},
 				},
 			})
@@ -220,7 +220,7 @@ func TestShareRenewCommand_WithMockServer(t *testing.T) {
 		ExpiresAt:    initExp,
 		Payload: &share.SharePayload{
 			Files: map[string]string{
-				".claude/.credentials.json": base64.StdEncoding.EncodeToString([]byte(`{"token":"secret-old"}`)),
+				".claude/.credentials.json": base64.StdEncoding.EncodeToString([]byte(`{"claudeAiOauth":{"accessToken":"secret-old"}}`)),
 			},
 		},
 	}

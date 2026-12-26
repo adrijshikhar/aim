@@ -2,8 +2,10 @@ package main
 
 import (
 	"context"
+	"crypto/ed25519"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"os"
@@ -14,6 +16,7 @@ import (
 
 	"github.com/aim-cli/aim/internal/agents"
 	"github.com/aim-cli/aim/internal/config"
+	"github.com/aim-cli/aim/internal/logger"
 	"github.com/aim-cli/aim/internal/presenter"
 	"github.com/aim-cli/aim/internal/profile"
 	"github.com/aim-cli/aim/internal/share"
@@ -55,7 +58,7 @@ func isFatalPollError(err error) bool {
 	if err == nil {
 		return false
 	}
-	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || share.IsPeerTrustError(err) {
 		return true
 	}
 	msg := err.Error()
@@ -166,6 +169,8 @@ func newShareStatusCmd(pm *profile.ProfileManager) *cobra.Command {
 					lipgloss.NewStyle().Foreground(tui.StatusYellow).Render("!"))
 			}
 
+			printOwnFingerprint(cmd.OutOrStdout(), shareBaseDir(pm))
+
 			store := share.NewStore(shareBaseDir(pm))
 			defer func() { _ = store.Close() }()
 			profs := store.GetSharedProfiles()
@@ -229,29 +234,10 @@ func newShareRequestCmd(pm *profile.ProfileManager) *cobra.Command {
 
 			store := share.NewStore(shareBaseDir(pm))
 			defer func() { _ = store.Close() }()
-			targetHost := peer
-			for _, p := range store.GetPeers() {
-				shortHost := strings.TrimSuffix(strings.ToLower(p.HostName), ".local")
-				if strings.EqualFold(p.HostName, peer) || strings.EqualFold(shortHost, strings.ToLower(peer)) || p.VPNIP == peer {
-					if p.HostName != "" {
-						targetHost = p.HostName
-					} else {
-						targetHost = p.VPNIP
-					}
-					break
-				}
-			}
-
-			client := share.NewClient(4319)
-			reqCtx, reqCancel := context.WithTimeout(cmd.Context(), 5*time.Second)
-			resp, err := client.RequestLease(reqCtx, targetHost, profileName, agent, hours)
-			reqCancel()
-			if err != nil && !strings.Contains(targetHost, ".") {
-				// Retry with .local for zero-conf mDNS resolution
-				retryCtx, retryCancel := context.WithTimeout(cmd.Context(), 5*time.Second)
-				resp, err = client.RequestLease(retryCtx, targetHost+".local", profileName, agent, hours)
-				retryCancel()
-			}
+			client := share.NewClient(4319, store)
+			resp, targetHost, err := share.AskPeer(cmd.Context(), store, peer, 5*time.Second, func(ctx context.Context, address string) (*share.LeaseResponse, error) {
+				return client.RequestLease(ctx, address, profileName, agent, hours)
+			})
 			if err != nil {
 				return fmt.Errorf("lease request failed: %w", err)
 			}
@@ -374,29 +360,10 @@ func newShareRenewCmd(pm *profile.ProfileManager) *cobra.Command {
 			defer func() {
 				_ = store.Close()
 			}()
-			targetHost := peer
-			for _, p := range store.GetPeers() {
-				shortHost := strings.TrimSuffix(strings.ToLower(p.HostName), ".local")
-				if strings.EqualFold(p.HostName, peer) || strings.EqualFold(shortHost, strings.ToLower(peer)) || p.VPNIP == peer {
-					if p.HostName != "" {
-						targetHost = p.HostName
-					} else {
-						targetHost = p.VPNIP
-					}
-					break
-				}
-			}
-
-			client := share.NewClient(4319)
-			reqCtx, reqCancel := context.WithTimeout(cmd.Context(), 5*time.Second)
-			resp, err := client.RequestLease(reqCtx, targetHost, profileName, "all", hours)
-			reqCancel()
-			if err != nil && !strings.Contains(targetHost, ".") {
-				// Retry with .local for zero-conf mDNS resolution
-				retryCtx, retryCancel := context.WithTimeout(cmd.Context(), 5*time.Second)
-				resp, err = client.RequestLease(retryCtx, targetHost+".local", profileName, "all", hours)
-				retryCancel()
-			}
+			client := share.NewClient(4319, store)
+			resp, targetHost, err := share.AskPeer(cmd.Context(), store, peer, 5*time.Second, func(ctx context.Context, address string) (*share.LeaseResponse, error) {
+				return client.RequestLease(ctx, address, profileName, "all", hours)
+			})
 			if err != nil {
 				return fmt.Errorf("renewal request failed: %w", err)
 			}
@@ -477,6 +444,35 @@ func newShareReleaseCmd(pm *profile.ProfileManager) *cobra.Command {
 	}
 }
 
+// printKeyFingerprint shows a node key for two people to compare: the first
+// contact with a peer trusts whatever key it presents.
+func printKeyFingerprint(out io.Writer, label string, key ed25519.PublicKey) {
+	_, _ = fmt.Fprintf(out, "  %s %s\n",
+		lipgloss.NewStyle().Foreground(tui.TextMuted).Render(label),
+		lipgloss.NewStyle().Foreground(tui.TextBright).Render(share.KeyFingerprint(key)))
+}
+
+// printOwnFingerprint shows this node's key, which a teammate needs to check their first contact.
+func printOwnFingerprint(out io.Writer, aimDir string) {
+	key, _, err := share.EnsureNodeKeypair(aimDir)
+	if err != nil {
+		logger.Debug("[share] no node key to show: %v", err)
+		return
+	}
+	printKeyFingerprint(out, "Own key fingerprint:", key)
+}
+
+func printPeerFingerprint(out io.Writer, name string, key ed25519.PublicKey) {
+	if share.KeyFingerprint(key) == "" {
+		_, _ = fmt.Fprintf(out, "%s This peer sent no identity key, so you cannot borrow from it until it updates aim.\n",
+			lipgloss.NewStyle().Foreground(tui.StatusYellow).Render("!"))
+		return
+	}
+	printKeyFingerprint(out, "Peer key fingerprint:", key)
+	_, _ = fmt.Fprintf(out, "  Compare it with what 'aim share status' shows on your teammate's machine.\n"+
+		"  If they differ, run 'aim share peer rm %s'.\n", name)
+}
+
 func newSharePeerCmd(pm *profile.ProfileManager) *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "peer",
@@ -503,6 +499,7 @@ func newSharePeerCmd(pm *profile.ProfileManager) *cobra.Command {
 			fmt.Fprintf(cmd.OutOrStdout(), "%s Added peer %s (%s, profiles: %v)\n",
 				lipgloss.NewStyle().Foreground(tui.StatusGreen).Render("✔"),
 				peer.HostName, peer.VPNIP, peer.Profiles)
+			printPeerFingerprint(cmd.OutOrStdout(), ip, peer.PublicKey)
 			return nil
 		},
 	})
@@ -569,6 +566,7 @@ func newShareServeCmd(pm *profile.ProfileManager) *cobra.Command {
 			fmt.Fprintf(cmd.OutOrStdout(), "%s AIM P2P Share Server listening on %s (press Ctrl+C to stop)\n",
 				lipgloss.NewStyle().Foreground(tui.StatusGreen).Render("✔"),
 				addr)
+			printKeyFingerprint(cmd.OutOrStdout(), "Own key fingerprint:", server.PublicKey())
 
 			errCh := make(chan error, 1)
 			go func() {
