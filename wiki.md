@@ -190,9 +190,9 @@ Launching `aim` without arguments opens the terminal user interface built with C
 - **Profile Navigation**: Use `↑` / `↓` (`k` / `j`) to browse configured profiles.
 - **Agent Tabs**: Use `Tab` / `Shift+Tab` or numbers `[1]`, `[2]`... to filter profiles by agent.
 - **Live Quota Gauges**: Color-coded capacity indicators:
-  - 🟢 **Green (`>30%`)**: Ample quota available.
-  - 🟡 **Yellow (`10%–30%`)**: Approaching threshold.
-  - 🔴 **Red (`<10%`)**: Depleted or near rate limit.
+  - 🟢 **Green (`>50%`)**: Ample quota available.
+  - 🟡 **Yellow (`15%–50%`)**: Approaching threshold.
+  - 🔴 **Red (`<15%`)**: Depleted or near rate limit.
 - **Inspector Drawer**: Selecting a profile displays 5-hour limit, weekly limit, reset countdowns, credits remaining, and cache freshness.
 - **Keybindings** (press `?` in the dashboard for the same list):
 
@@ -405,7 +405,7 @@ Pressing `F` in the interactive dashboard opens the feedback modal:
 ### 10.3 Panic Recovery & Sanitized Crash Bundles
 AIM registers a top-level crash recovery boundary across all command invocations. If an unexpected panic occurs:
 - The panic message and stack trace are scrubbed of personal home paths (`~`) and credentials (OAuth tokens, API keys, Bearer headers).
-- A structured crash report is written to disk at `~/.aim/reports/`.
+- The scrubbed report is written to the debug log, `aim-debug.log`. The crash message prints its full path.
 - A pre-filled GitHub issue URL (capped at 4,000 characters to prevent HTTP 414 errors) is printed to the terminal for one-click issue creation.
 
 ---
