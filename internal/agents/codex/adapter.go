@@ -265,7 +265,9 @@ func copyHostConfig(realHome, profileCodexDir string) {
 			// Host servers and plugin enablement reach sessions through the
 			// session merge (T4, G5): a new profile starts with none of its own.
 			cleaned = string(stripTables(profileCodexDir, []byte(cleaned), "mcp_servers", "plugins"))
-			_ = merge.AtomicWrite(destConfig, []byte(cleaned), 0o600)
+			if err := merge.AtomicWrite(destConfig, []byte(cleaned), 0o600); err != nil {
+				logger.Warn("[codex] Failed to write %s: %v", destConfig, err)
+			}
 		}
 	} else {
 		// Migrate any existing hostHooksJSON paths and deduplicate tables
@@ -278,7 +280,9 @@ func copyHostConfig(realHome, profileCodexDir string) {
 			}
 			cleaned, dupes := deduplicateTomlTables(destStr)
 			if changed || dupes > 0 {
-				_ = merge.AtomicWrite(destConfig, []byte(cleaned), 0o600)
+				if err := merge.AtomicWrite(destConfig, []byte(cleaned), 0o600); err != nil {
+					logger.Warn("[codex] Failed to write %s: %v", destConfig, err)
+				}
 			}
 		}
 	}

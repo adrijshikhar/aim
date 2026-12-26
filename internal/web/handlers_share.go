@@ -339,7 +339,10 @@ func (s *Server) respondShareStatus(w http.ResponseWriter, r *http.Request, refr
 	defer cancelPending()
 	pReq, err := http.NewRequestWithContext(ctxPending, http.MethodGet, "http://127.0.0.1:4319/api/share/pending", nil)
 	if err == nil {
-		if pResp, err := http.DefaultClient.Do(pReq); err == nil {
+		tr := &http.Transport{DisableKeepAlives: true}
+		defer tr.CloseIdleConnections()
+		pClient := &http.Client{Timeout: 500 * time.Millisecond, Transport: tr}
+		if pResp, err := pClient.Do(pReq); err == nil {
 			if pResp.StatusCode == http.StatusOK {
 				_ = json.NewDecoder(io.LimitReader(pResp.Body, 4<<20)).Decode(&pendingRequests)
 			}
@@ -730,6 +733,36 @@ func (s *Server) handleRevokeShareLease(w http.ResponseWriter, r *http.Request) 
 	_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "revoked": revoked})
 }
 
+func forwardShareDaemonRequest(w http.ResponseWriter, ctx context.Context, endpoint string, body []byte) bool {
+	pReq, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(body))
+	if err != nil {
+		return false
+	}
+	pReq.Header.Set("Content-Type", "application/json")
+	tr := &http.Transport{DisableKeepAlives: true}
+	defer tr.CloseIdleConnections()
+	client := &http.Client{Timeout: 5 * time.Second, Transport: tr}
+	pResp, err := client.Do(pReq)
+	if err != nil {
+		return false
+	}
+	respBody, readErr := io.ReadAll(io.LimitReader(pResp.Body, 4<<20))
+	pResp.Body.Close()
+	if readErr != nil {
+		writeJSONError(w, http.StatusBadGateway, "failed to read share daemon response: "+readErr.Error())
+		return true
+	}
+
+	// If daemon handled it successfully (200), or explicitly rejected with domain error (400, 403)
+	if pResp.StatusCode == http.StatusOK || pResp.StatusCode == http.StatusBadRequest || pResp.StatusCode == http.StatusForbidden {
+		w.Header().Set("Content-Type", pResp.Header.Get("Content-Type"))
+		w.WriteHeader(pResp.StatusCode)
+		_, _ = w.Write(respBody)
+		return true
+	}
+	return false
+}
+
 func (s *Server) handleApproveShareRequest(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		writeJSONError(w, http.StatusMethodNotAllowed, "method not allowed")
@@ -748,22 +781,8 @@ func (s *Server) handleApproveShareRequest(w http.ResponseWriter, r *http.Reques
 	defer cancel()
 
 	// 1. First attempt to call the running P2P share daemon on port 4319
-	pReq, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://127.0.0.1:4319/api/share/approve", bytes.NewReader(body))
-	if err == nil {
-		pReq.Header.Set("Content-Type", "application/json")
-		pResp, err := http.DefaultClient.Do(pReq)
-		if err == nil {
-			respBody, _ := io.ReadAll(io.LimitReader(pResp.Body, 4<<20))
-			pResp.Body.Close()
-
-			// If daemon handled it successfully (200), or explicitly rejected with domain error (400, 403)
-			if pResp.StatusCode == http.StatusOK || pResp.StatusCode == http.StatusBadRequest || pResp.StatusCode == http.StatusForbidden {
-				w.Header().Set("Content-Type", pResp.Header.Get("Content-Type"))
-				w.WriteHeader(pResp.StatusCode)
-				_, _ = w.Write(respBody)
-				return
-			}
-		}
+	if forwardShareDaemonRequest(w, ctx, "http://127.0.0.1:4319/api/share/approve", body) {
+		return
 	}
 
 	// 2. Direct fallback via Store if daemon on :4319 is unreachable or returned 404
@@ -873,21 +892,8 @@ func (s *Server) handleDenyShareRequest(w http.ResponseWriter, r *http.Request) 
 	defer cancel()
 
 	// 1. First attempt to call the running P2P share daemon on port 4319
-	pReq, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://127.0.0.1:4319/api/share/deny", bytes.NewReader(body))
-	if err == nil {
-		pReq.Header.Set("Content-Type", "application/json")
-		pResp, err := http.DefaultClient.Do(pReq)
-		if err == nil {
-			respBody, _ := io.ReadAll(io.LimitReader(pResp.Body, 4<<20))
-			pResp.Body.Close()
-
-			if pResp.StatusCode == http.StatusOK || pResp.StatusCode == http.StatusBadRequest || pResp.StatusCode == http.StatusForbidden {
-				w.Header().Set("Content-Type", pResp.Header.Get("Content-Type"))
-				w.WriteHeader(pResp.StatusCode)
-				_, _ = w.Write(respBody)
-				return
-			}
-		}
+	if forwardShareDaemonRequest(w, ctx, "http://127.0.0.1:4319/api/share/deny", body) {
+		return
 	}
 
 	// 2. Direct fallback via Store if daemon on :4319 is unreachable or returned 404

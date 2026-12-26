@@ -8,6 +8,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/aim-cli/aim/internal/logger"
 	"github.com/aim-cli/aim/internal/merge"
 	"github.com/aim-cli/aim/internal/oauth"
 )
@@ -181,7 +182,9 @@ func (c *CacheStore) Flush(agent string) {
 			}
 		}
 	}
-	_ = c.saveAtomic()
+	if err := c.saveAtomic(); err != nil {
+		logger.Debug("[usage] Failed to persist cache after Flush: %v", err)
+	}
 }
 
 // Delete removes a specific profile report from the cache.
@@ -192,7 +195,9 @@ func (c *CacheStore) Delete(agent, profile string) {
 	if c.reports != nil {
 		delete(c.reports, key(agent, profile))
 	}
-	_ = c.saveAtomic()
+	if err := c.saveAtomic(); err != nil {
+		logger.Debug("[usage] Failed to persist cache after Delete: %v", err)
+	}
 }
 
 // Rename updates all cached reports for oldProfile to newProfile.
@@ -217,7 +222,9 @@ func (c *CacheStore) RenameAgent(agent, oldProfile, newProfile string) {
 			c.reports[key(parts[0], newProfile)] = rep
 		}
 	}
-	_ = c.saveAtomic()
+	if err := c.saveAtomic(); err != nil {
+		logger.Debug("[usage] Failed to persist cache after RenameAgent: %v", err)
+	}
 }
 
 func (c *CacheStore) saveAtomic() error {

@@ -45,10 +45,26 @@ func (p *Provider) ensureDBInitialized(ctx context.Context, srcDB, destDB string
 	if out, err := execCmd.CombinedOutput(); err != nil {
 		logger.Debug("[session/codex] failed to clear cloned db %s: %s: %v", destDB, string(out), err)
 	}
+	ensurePrivateFileMode(destDB)
 	return nil
 }
 
+func ensurePrivateFileMode(path string) {
+	if _, err := os.Stat(path); err != nil {
+		return
+	}
+	if err := os.Chmod(path, 0600); err != nil {
+		logger.Debug("[session/codex] failed to chmod 0600 on %s: %v", path, err)
+	}
+}
+
 func (p *Provider) copyThreadInStateDB(ctx context.Context, srcDB, destDB, srcID, targetID, targetRolloutPath string) error {
+	if !isValidSessionID(srcID) {
+		return fmt.Errorf("invalid source session ID %q", srcID)
+	}
+	if !isValidSessionID(targetID) {
+		return fmt.Errorf("invalid target session ID %q", targetID)
+	}
 	if err := p.ensureDBInitialized(ctx, srcDB, destDB); err != nil {
 		logger.Debug("[session/codex] ensureDBInitialized error: %v", err)
 	}
@@ -115,6 +131,12 @@ DETACH DATABASE src;
 }
 
 func (p *Provider) copyThreadHistoryDB(ctx context.Context, srcHistoryDB, destHistoryDB, srcID, targetID, targetRolloutPath string) error {
+	if !isValidSessionID(srcID) {
+		return fmt.Errorf("invalid source session ID %q", srcID)
+	}
+	if !isValidSessionID(targetID) {
+		return fmt.Errorf("invalid target session ID %q", targetID)
+	}
 	if _, err := os.Stat(srcHistoryDB); err != nil {
 		return nil // No source history DB, nothing to copy
 	}
@@ -222,17 +244,21 @@ func copyFileWithReplace(src, dst, oldID, newID string) (err error) {
 	}
 	defer in.Close()
 
-	if err := os.MkdirAll(filepath.Dir(dst), 0755); err != nil {
+	dstDir := filepath.Dir(dst)
+	if err := os.MkdirAll(dstDir, 0700); err != nil {
 		return fmt.Errorf("failed to create directory for destination %s: %w", dst, err)
 	}
 
-	out, err := os.Create(dst)
+	out, err := os.CreateTemp(dstDir, ".rollout-*.tmp")
 	if err != nil {
-		return fmt.Errorf("failed to create destination %s: %w", dst, err)
+		return fmt.Errorf("failed to create temporary destination for %s: %w", dst, err)
 	}
+	tmpPath := out.Name()
+	cleanup := true
 	defer func() {
-		if closeErr := out.Close(); closeErr != nil && err == nil {
-			err = fmt.Errorf("failed to close destination %s: %w", dst, closeErr)
+		if cleanup {
+			_ = out.Close()
+			_ = os.Remove(tmpPath)
 		}
 	}()
 
@@ -268,6 +294,13 @@ func copyFileWithReplace(src, dst, oldID, newID string) (err error) {
 	if err = out.Sync(); err != nil {
 		return fmt.Errorf("failed to sync destination %s: %w", dst, err)
 	}
+	if err = out.Close(); err != nil {
+		return fmt.Errorf("failed to close destination %s: %w", dst, err)
+	}
+	if err = os.Rename(tmpPath, dst); err != nil {
+		return fmt.Errorf("failed to replace destination %s: %w", dst, err)
+	}
+	cleanup = false
 	return nil
 }
 

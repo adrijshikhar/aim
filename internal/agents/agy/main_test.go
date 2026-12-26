@@ -5,16 +5,25 @@ import (
 	"testing"
 )
 
-// TestMain points AIM_HOME at a scratch dir for the whole package. Several
-// tests here save config or shared state without setting it themselves, and on
-// a machine with a legacy ~/.aim that would overwrite the real ~/.aim/config.json.
+// TestMain provides an isolated scratch AIM_HOME, AIM_REAL_HOME, and HOME for
+// the internal/agents/agy package so no test config writes, shared state, or
+// profile bridges can touch the user's real home directory.
 func TestMain(m *testing.M) {
-	dir, err := os.MkdirTemp("", "aim-test-home-*")
+	tempHome, err := os.MkdirTemp("", "aim-test-agy-home-*")
 	if err != nil {
 		panic(err)
 	}
-	_ = os.Setenv("AIM_HOME", dir)
+	realHome, err := os.MkdirTemp("", "aim-test-agy-real-home-*")
+	if err != nil {
+		panic(err)
+	}
+	_ = os.Setenv("AIM_HOME", tempHome)
+	_ = os.Setenv("AIM_REAL_HOME", realHome)
+	_ = os.Setenv("HOME", tempHome)
+
 	code := m.Run()
-	_ = os.RemoveAll(dir)
+
+	_ = os.RemoveAll(tempHome)
+	_ = os.RemoveAll(realHome)
 	os.Exit(code)
 }

@@ -2,6 +2,7 @@ package share
 
 import (
 	"context"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -128,8 +129,8 @@ func TestClient_NetworkFailureModes(t *testing.T) {
 		{
 			name: "request lease context timeout",
 			handler: func(w http.ResponseWriter, r *http.Request) {
-				time.Sleep(100 * time.Millisecond)
-				w.WriteHeader(http.StatusOK)
+				_, _ = io.Copy(io.Discard, r.Body)
+				<-r.Context().Done()
 			},
 			ctxTimeout: 20 * time.Millisecond,
 			call: func(ctx context.Context, c *Client, target string) error {

@@ -14,6 +14,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/aim-cli/aim/internal/logger"
 	"github.com/aim-cli/aim/internal/merge"
 )
 
@@ -505,9 +506,11 @@ func (s *ShareStore) AppendAudit(entry AuditEntry) error {
 	if s.db != nil {
 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 		defer cancel()
-		if err := s.db.AppendAudit(ctx, entry); err == nil {
+		err := s.db.AppendAudit(ctx, entry)
+		if err == nil {
 			return nil
 		}
+		logger.Debug("[share] SQLite AppendAudit failed, falling back to JSON: %v", err)
 	}
 
 	s.mu.Lock()
@@ -543,9 +546,11 @@ func (s *ShareStore) GetAuditLogs(limit int) []AuditEntry {
 	if s.db != nil {
 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 		defer cancel()
-		if logs, err := s.db.GetAuditLogs(ctx, limit); err == nil {
+		logs, err := s.db.GetAuditLogs(ctx, limit)
+		if err == nil {
 			return logs
 		}
+		logger.Debug("[share] SQLite GetAuditLogs failed, falling back to JSON: %v", err)
 	}
 
 	s.mu.RLock()
@@ -570,9 +575,11 @@ func (s *ShareStore) GetAuditCount() int {
 	if s.db != nil {
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 		defer cancel()
-		if count, err := s.db.GetAuditCount(ctx); err == nil {
+		count, err := s.db.GetAuditCount(ctx)
+		if err == nil {
 			return count
 		}
+		logger.Debug("[share] SQLite GetAuditCount failed, falling back to JSON: %v", err)
 	}
 
 	s.mu.RLock()

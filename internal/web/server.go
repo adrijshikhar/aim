@@ -393,7 +393,9 @@ func (s *Server) Shutdown(ctx context.Context) error {
 
 // Close immediately closes the server.
 func (s *Server) Close() error {
-	return s.Shutdown(context.Background())
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	return s.Shutdown(ctx)
 }
 
 func writeJSON(w http.ResponseWriter, status int, data any) {

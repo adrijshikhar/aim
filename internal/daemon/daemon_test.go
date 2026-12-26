@@ -211,10 +211,13 @@ func TestReadLastRunFromLog(t *testing.T) {
 		t.Errorf("expected empty message for nonexistent log")
 	}
 
-	// Add entry
-	_ = AppendDaemonLog(logPath, "INFO", "first run")
-	time.Sleep(10 * time.Millisecond)
-	_ = AppendDaemonLog(logPath, "INFO", "second run completed successfully")
+	// Add entries
+	if err := AppendDaemonLog(logPath, "INFO", "first run"); err != nil {
+		t.Fatalf("AppendDaemonLog failed: %v", err)
+	}
+	if err := AppendDaemonLog(logPath, "INFO", "second run completed successfully"); err != nil {
+		t.Fatalf("AppendDaemonLog failed: %v", err)
+	}
 
 	lastRun, msg = ReadLastDaemonRun(logPath)
 	if lastRun.IsZero() {

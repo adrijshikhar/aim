@@ -58,7 +58,9 @@ func (s *StashStore) Save(spentToken, agent, profile, accessToken, refreshToken 
 	if err := os.MkdirAll(s.Dir, 0700); err != nil {
 		return fmt.Errorf("failed to create unclaimed directory: %w", err)
 	}
-	_ = os.Chmod(s.Dir, 0700)
+	if err := os.Chmod(s.Dir, 0700); err != nil {
+		return fmt.Errorf("failed to set unclaimed directory permissions: %w", err)
+	}
 
 	cred := StashedCredential{
 		SpentTokenHash: HashToken(spentToken),
@@ -89,7 +91,11 @@ func (s *StashStore) Save(spentToken, agent, profile, accessToken, refreshToken 
 	tmpName := tmpFile.Name()
 
 	// Ensure 0600 permissions
-	_ = tmpFile.Chmod(0600)
+	if err := tmpFile.Chmod(0600); err != nil {
+		_ = tmpFile.Close()
+		_ = os.Remove(tmpName)
+		return fmt.Errorf("failed to set temporary stash file permissions: %w", err)
+	}
 
 	if _, err := tmpFile.Write(data); err != nil {
 		_ = tmpFile.Close()

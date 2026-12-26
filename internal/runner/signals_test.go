@@ -126,10 +126,14 @@ func TestSetupSignalForwarding_Terminal_DoesNotForwardSIGINT(t *testing.T) {
 	if err := cmd.Start(); err != nil {
 		t.Fatalf("failed to start sleep process: %v", err)
 	}
+	waitCh := make(chan error, 1)
+	go func() {
+		waitCh <- cmd.Wait()
+	}()
 	defer func() {
 		if cmd.Process != nil {
 			_ = cmd.Process.Kill()
-			_ = cmd.Wait()
+			<-waitCh
 		}
 	}()
 
@@ -155,12 +159,11 @@ func TestSetupSignalForwarding_Terminal_DoesNotForwardSIGINT(t *testing.T) {
 		t.Fatal("timed out waiting for self SIGINT")
 	}
 
-	// Give time for any unexpected forwarding
-	time.Sleep(100 * time.Millisecond)
-
-	// Child process should STILL be running because SIGINT was NOT forwarded
-	if err := cmd.Process.Signal(syscall.Signal(0)); err != nil {
+	// Child process should STILL be running because SIGINT was NOT forwarded.
+	select {
+	case err := <-waitCh:
 		t.Fatalf("child process died unexpectedly (SIGINT was incorrectly forwarded): %v", err)
+	case <-time.After(50 * time.Millisecond):
 	}
 }
 
