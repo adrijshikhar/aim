@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.22.3](https://github.com/adrijshikhar/aim/compare/v0.22.2...v0.22.3) (2026-12-26)
+
+
+### Bug Fixes
+
+* **tui,profile,share:** unlinked agent creds, cross-lease resume, and lease peer/agent matching ([#129](https://github.com/adrijshikhar/aim/issues/129)) ([a63f5e8](https://github.com/adrijshikhar/aim/commit/a63f5e8a49bd24b49d9d5b6840cd7715650eb3ea))
+
 ## [0.22.2](https://github.com/adrijshikhar/aim/compare/v0.22.1...v0.22.2) (2026-12-05)
 
 
