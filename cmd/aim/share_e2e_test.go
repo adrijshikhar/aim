@@ -414,7 +414,7 @@ func TestShare_P2P_ManualApprovalWorkflow(t *testing.T) {
 	if err := os.MkdirAll(codexDir, 0700); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(codexDir, "auth.json"), []byte(`{"openai_api_key":"sk-codex-123"}`), 0600); err != nil {
+	if err := os.WriteFile(filepath.Join(codexDir, "auth.json"), []byte(`{"OPENAI_API_KEY":"sk-codex-123"}`), 0600); err != nil {
 		t.Fatal(err)
 	}
 

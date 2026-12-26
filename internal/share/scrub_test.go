@@ -92,20 +92,20 @@ func TestLease_NeverReachesThePersonalCodexLogin(t *testing.T) {
 	t.Run("lender", func(t *testing.T) {
 		profilesDir := t.TempDir()
 		dir := filepath.Join(profilesDir, "work")
-		writeTestFile(t, filepath.Join(dir, ".codex/auth.json"), "lent")
+		writeTestFile(t, filepath.Join(dir, ".codex/auth.json"), fakeCodexLogin)
 		linkedHome(t, dir)
 		for _, agent := range []string{"codex", "all"} {
 			payload, err := PackageProfileCredentials(profilesDir, "work", agent)
 			if err != nil {
 				t.Fatal(err)
 			}
-			assertSameFiles(t, decodeFiles(t, payload.Files), map[string]string{".codex/auth.json": "lent"})
+			assertSameFiles(t, decodeFiles(t, payload.Files), map[string]string{".codex/auth.json": fakeCodexLogin})
 		}
 	})
 
 	t.Run("renewal", func(t *testing.T) {
 		mgr, profilesDir := setupTestLeaseManager(t)
-		files := map[string]string{".codex/auth.json": "lent", rel: "from an older lender"}
+		files := map[string]string{".codex/auth.json": fakeCodexLogin, rel: "from an older lender"}
 		name, err := installTestLease(mgr, "alice", "work", leaseWith("ls-1", "codex", nil, files))
 		if err != nil {
 			t.Fatal(err)
@@ -118,4 +118,22 @@ func TestLease_NeverReachesThePersonalCodexLogin(t *testing.T) {
 			t.Fatalf("the borrower's own login is now %q, %v", got, err)
 		}
 	})
+}
+
+// A link in place of the profile must not direct the scrub at another profile, or at the user's home.
+func TestScrubCredentials_RefusesALinkedProfile(t *testing.T) {
+	mgr, profilesDir := setupTestLeaseManager(t)
+	personal := t.TempDir()
+	login := filepath.Join(personal, ".codex/auth.json")
+	writeTestFile(t, login, "personal")
+	link := filepath.Join(profilesDir, "alice:work")
+	if err := os.Symlink(personal, link); err != nil {
+		t.Fatal(err)
+	}
+	if err := mgr.ScrubCredentials(link); err == nil {
+		t.Error("no error, although nothing was scrubbed")
+	}
+	if got, err := os.ReadFile(login); err != nil || string(got) != "personal" {
+		t.Errorf("the personal login is now %q, %v", got, err)
+	}
 }

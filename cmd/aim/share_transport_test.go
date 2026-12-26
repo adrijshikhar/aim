@@ -5,10 +5,13 @@ import (
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
 	"encoding/json"
 	"errors"
 	"io"
 	"log"
+	"math/big"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -54,6 +57,21 @@ func startLender(t *testing.T) (*share.Server, *countingListener) {
 	go func() { _ = srv.Serve(counting) }()
 	t.Cleanup(func() { _ = srv.Close() })
 	return srv, counting
+}
+
+// startTLSLender serves handler as the machine that holds key and returns its address.
+func startTLSLender(t *testing.T, key ed25519.PrivateKey, handler http.HandlerFunc) string {
+	t.Helper()
+	tmpl := &x509.Certificate{SerialNumber: big.NewInt(1), NotAfter: time.Now().Add(time.Hour)}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, key.Public(), key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ts := httptest.NewUnstartedServer(handler)
+	ts.TLS = &tls.Config{MinVersion: tls.VersionTLS13, Certificates: []tls.Certificate{{Certificate: [][]byte{der}, PrivateKey: key}}}
+	ts.StartTLS()
+	t.Cleanup(ts.Close)
+	return ts.Listener.Addr().String()
 }
 
 func pinPeer(t *testing.T, store *share.ShareStore, address string, key ed25519.PublicKey) {

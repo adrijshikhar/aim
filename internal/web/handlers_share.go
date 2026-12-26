@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/aim-cli/aim/internal/config"
@@ -45,6 +46,8 @@ type ActiveLeaseInfo struct {
 	ExpiresAt     time.Time `json:"expires_at"`
 	IsExpired     bool      `json:"is_expired"`
 	IsRevoked     bool      `json:"is_revoked"`
+
+	meta share.LeaseMeta
 }
 
 func extractPeerHost(raw string) (string, bool) {
@@ -116,8 +119,14 @@ func isHostnameChar(c byte) bool {
 	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-'
 }
 
-// leaseCheckTimeout bounds one attempt to check a lease while the dashboard waits.
-const leaseCheckTimeout = 600 * time.Millisecond
+const (
+	// leaseCheckTimeout bounds one attempt to check a lease while the dashboard waits.
+	leaseCheckTimeout = 600 * time.Millisecond
+	// leaseChecksTimeout bounds all checks of one refresh together, well within the server's write timeout.
+	leaseChecksTimeout = 8 * time.Second
+	// maxLeaseChecks is how many leases are checked at once.
+	maxLeaseChecks = 8
+)
 
 // leaseEnded asks the peer that name stands for whether a lease is over. Only an answer from the machine with the
 // saved key counts: a forged one would end a lease that is still good.
@@ -133,25 +142,77 @@ func leaseEnded(ctx context.Context, peers share.PeerSource, name, leaseID strin
 	return status.Revoked || !status.Active
 }
 
-// refreshGrantedLeases notes which borrowers gave a lease back. A borrower that is no saved peer cannot be checked,
-// so its lease stays listed until it says so itself or the lease expires.
+// checkLeases runs check for the leases 0 to n-1, several at once, and skips what is left when ctx ends.
+func checkLeases(ctx context.Context, n int, check func(i int)) {
+	var wg sync.WaitGroup
+	slots := make(chan struct{}, maxLeaseChecks)
+	for i := range n {
+		select {
+		case slots <- struct{}{}:
+		case <-ctx.Done():
+		}
+		if ctx.Err() != nil {
+			break
+		}
+		wg.Go(func() {
+			defer func() { <-slots }()
+			check(i)
+		})
+	}
+	wg.Wait()
+}
+
+// refreshGrantedLeases notes which borrowers gave a lease back. The borrower is known by its address, and has to be
+// the saved peer that it called itself: any other machine knows nothing of the lease and would seem to have ended it.
+// The lease of a borrower that is no saved peer stays listed until it says so itself or the lease expires.
 func refreshGrantedLeases(ctx context.Context, store *share.ShareStore, granted []share.GrantedLease, now time.Time) {
-	for i := range granted {
+	checkLeases(ctx, len(granted), func(i int) {
 		gl := &granted[i]
 		if gl.Revoked || !now.Before(gl.ExpiresAt) {
-			continue
+			return
 		}
-		borrower, _ := share.KnownPeer(store, gl.BorrowerIP, gl.BorrowerID)
-		if leaseEnded(ctx, store, borrower, gl.LeaseID) {
-			gl.Revoked = true
-			_, _ = store.RevokeGrantedLease(gl.LeaseID)
+		borrower, key := share.KnownPeer(store, gl.BorrowerIP)
+		_, named := share.KnownPeer(store, gl.BorrowerID)
+		if key == nil || !key.Equal(named) || !leaseEnded(ctx, store, borrower, gl.LeaseID) {
+			return
 		}
-	}
+		gl.Revoked = true
+		if _, err := store.RevokeGrantedLease(gl.LeaseID); err != nil {
+			logger.Warn("[web] could not record that lease %s ended: %v", gl.LeaseID, err)
+		}
+	})
 }
 
 func collectActiveLeases(ctx context.Context, peers share.PeerSource, refresh bool, now time.Time) []ActiveLeaseInfo {
-	activeLeases := make([]ActiveLeaseInfo, 0)
 	profRoot := filepath.Join(config.BaseDir(), "profiles")
+	activeLeases := readActiveLeases(profRoot, now)
+	if !refresh {
+		return activeLeases
+	}
+	mgr := share.NewLeaseManager(profRoot)
+	checkLeases(ctx, len(activeLeases), func(i int) {
+		lease := &activeLeases[i]
+		if lease.IsRevoked || lease.IsExpired {
+			return
+		}
+		lender, _ := lease.meta.Lender(peers)
+		if !leaseEnded(ctx, peers, lender, lease.meta.LeaseID) {
+			return
+		}
+		lease.IsRevoked = true
+		// Only the lease that was checked ends, not one that replaced it meanwhile.
+		if err := mgr.RecordLeaseHeartbeat(lease.LocalProfile, lease.meta.LeaseID, false); err != nil {
+			logger.Warn("[web] could not end lease %s: %v", lease.LocalProfile, err)
+		}
+		if current, err := mgr.GetLeaseMeta(lease.LocalProfile); err == nil && current.LeaseID != lease.meta.LeaseID {
+			*lease = activeLeaseInfo(lease.LocalProfile, *current, now)
+		}
+	})
+	return activeLeases
+}
+
+func readActiveLeases(profRoot string, now time.Time) []ActiveLeaseInfo {
+	activeLeases := make([]ActiveLeaseInfo, 0)
 	root, err := os.OpenRoot(profRoot)
 	if err != nil {
 		return activeLeases
@@ -173,26 +234,24 @@ func collectActiveLeases(ctx context.Context, peers share.PeerSource, refresh bo
 		if err := json.Unmarshal(data, &meta); err != nil {
 			continue
 		}
-		isRevoked := meta.Revoked
-		if !isRevoked && now.Before(meta.ExpiresAt) && refresh {
-			lender, _ := meta.Lender(peers)
-			if isRevoked = leaseEnded(ctx, peers, lender, meta.LeaseID); isRevoked {
-				_ = share.NewLeaseManager(profRoot).RevokeLease(e.Name())
-			}
-		}
-		activeLeases = append(activeLeases, ActiveLeaseInfo{
-			LocalProfile:  e.Name(),
-			SourcePeer:    meta.SourcePeer,
-			SourceProfile: meta.SourceProfile,
-			Agent:         meta.Agent,
-			Agents:        meta.Agents,
-			GrantedAt:     meta.GrantedAt,
-			ExpiresAt:     meta.ExpiresAt,
-			IsExpired:     now.After(meta.ExpiresAt),
-			IsRevoked:     isRevoked,
-		})
+		activeLeases = append(activeLeases, activeLeaseInfo(e.Name(), meta, now))
 	}
 	return activeLeases
+}
+
+func activeLeaseInfo(localProfile string, meta share.LeaseMeta, now time.Time) ActiveLeaseInfo {
+	return ActiveLeaseInfo{
+		LocalProfile:  localProfile,
+		SourcePeer:    meta.SourcePeer,
+		SourceProfile: meta.SourceProfile,
+		Agent:         meta.Agent,
+		Agents:        meta.Agents,
+		GrantedAt:     meta.GrantedAt,
+		ExpiresAt:     meta.ExpiresAt,
+		IsExpired:     now.After(meta.ExpiresAt),
+		IsRevoked:     meta.Revoked,
+		meta:          meta,
+	}
 }
 
 func buildPeerShareURL(rawAddr, port, path, rawQuery string) (string, bool) {
@@ -236,12 +295,14 @@ func (s *Server) respondShareStatus(w http.ResponseWriter, r *http.Request, refr
 	totalAudit := store.GetAuditCount()
 
 	now := time.Now()
+	checkCtx, cancelChecks := context.WithTimeout(r.Context(), leaseChecksTimeout)
+	defer cancelChecks()
 	if refresh {
-		refreshGrantedLeases(r.Context(), store, granted, now)
+		refreshGrantedLeases(checkCtx, store, granted, now)
 	}
 
 	// Read active leased profiles on disk
-	activeLeases := collectActiveLeases(r.Context(), store, refresh, now)
+	activeLeases := collectActiveLeases(checkCtx, store, refresh, now)
 
 	// Query active pending approval requests from P2P daemon on :4319
 	var pendingRequests []share.PendingRequestInfo
@@ -420,7 +481,9 @@ func (s *Server) handleAddSharePeer(w http.ResponseWriter, r *http.Request) {
 }
 
 type RequestLeasePayload struct {
-	Peer    string `json:"peer"`
+	Peer string `json:"peer"`
+	// Address is what the selected peer was saved under. Peer is then only the name to show for it.
+	Address string `json:"address,omitempty"`
 	Profile string `json:"profile"`
 	Agent   string `json:"agent"`
 	Hours   int    `json:"hours"`
@@ -439,6 +502,14 @@ func (s *Server) handleRequestShareLease(w http.ResponseWriter, r *http.Request)
 	}
 
 	store := s.getShareStore()
+	// The host name is what the peer calls itself. When it does not lead to the peer that was selected, because
+	// another one is saved under that name, the peer goes by its address.
+	if req.Address != "" {
+		_, selected := share.KnownPeer(store, req.Address)
+		if _, named := share.KnownPeer(store, req.Peer); !selected.Equal(named) {
+			req.Peer = req.Address
+		}
+	}
 	client := share.NewClient(4319, store)
 	resp, targetHost, err := share.AskPeer(r.Context(), store, req.Peer, 5*time.Second, func(ctx context.Context, address string) (*share.LeaseResponse, error) {
 		return client.RequestLease(ctx, address, req.Profile, req.Agent, req.Hours)

@@ -823,6 +823,8 @@ export function NetworkView({ profiles = [] }: NetworkViewProps) {
       });
       setAddHost('');
       setAddedPeer(peer);
+      // The fingerprint has to be seen even if the dialog was closed while the peer was being added.
+      setIsConnectOpen(true);
       await loadStatus();
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : 'Could not reach teammate';
@@ -842,6 +844,7 @@ export function NetworkView({ profiles = [] }: NetworkViewProps) {
     try {
       const res = await requestShareLease({
         peer: selectedPeer.hostname,
+        address: selectedPeer.addresses?.[0] || selectedPeer.vpn_ip,
         profile: selectedProfile,
         agent: selectedAgent,
         hours: leaseHours,
@@ -1652,10 +1655,10 @@ export function NetworkView({ profiles = [] }: NetworkViewProps) {
                     </div>
                     <div className="space-y-1">
                       <h4 className="text-sm font-semibold text-foreground font-sans">
-                        No Teammates Discovered Yet
+                        No Teammates Added Yet
                       </h4>
                       <p className="text-xs text-muted-foreground max-w-md mx-auto leading-relaxed">
-                        AIM actively listens for teammates broadcasting on the internal VPN subnet via mDNS. When a teammate starts sharing an agent profile, they will appear here automatically.
+                        Add a teammate by their VPN IP or host name. AIM does not search the network, so nobody appears here on their own. Refresh then shows what your teammates share.
                       </p>
                     </div>
                     <div className="flex items-center justify-center gap-2 pt-1">
@@ -3141,7 +3144,7 @@ export function NetworkView({ profiles = [] }: NetworkViewProps) {
                     {addedPeer.fingerprint}
                   </code>
                   <p className="text-xs text-muted-foreground">
-                    If it differs, another machine may have answered. Run <code>aim share peer rm {addedPeer.vpn_ip || addedPeer.hostname}</code> and do not borrow from it.
+                    If it differs, another machine may have answered. Remove it with <code>aim share peer rm</code> and the address you entered, and do not borrow from it.
                   </p>
                 </div>
               )}

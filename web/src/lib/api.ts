@@ -476,6 +476,8 @@ export interface PeerInfoDTO {
   last_seen: string;
   profiles: string[];
   shared_profiles?: SharedProfileConfigDTO[];
+  /** What the user typed to add this peer. The host name is only what the peer calls itself. */
+  addresses?: string[];
 }
 
 export interface ActiveLeaseDTO {
@@ -664,6 +666,7 @@ export async function addSharePeer(host: string): Promise<AddedPeerDTO> {
 
 export async function requestShareLease(payload: {
   peer: string;
+  address?: string;
   profile: string;
   agent: string;
   hours: number;

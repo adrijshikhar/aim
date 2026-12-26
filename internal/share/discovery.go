@@ -12,6 +12,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptrace"
+	"net/url"
 	"slices"
 	"strconv"
 	"strings"
@@ -25,17 +26,20 @@ import (
 type DiscoveryService struct {
 	store      *ShareStore
 	port       int
+	transport  *http.Transport
 	httpClient *http.Client
 }
 
 func NewDiscovery(store *ShareStore, port int) *DiscoveryService {
+	// Without a proxy or redirects, the connection leads to the very machine that was named.
+	transport := &http.Transport{DisableKeepAlives: true}
 	return &DiscoveryService{
-		store: store,
-		port:  port,
+		store:     store,
+		port:      port,
+		transport: transport,
 		httpClient: &http.Client{
-			Timeout: 1500 * time.Millisecond,
-			// Without a proxy or redirects, the connection leads to the very machine that was named.
-			Transport:     &http.Transport{DisableKeepAlives: true},
+			Timeout:       1500 * time.Millisecond,
+			Transport:     transport,
 			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 		},
 	}
@@ -119,7 +123,7 @@ func (pr *PingResponse) UnmarshalJSON(data []byte) error {
 
 // PingPeerWithURL asks the machine at rawURL who it is and saves it as a peer under the name in rawURL.
 func (d *DiscoveryService) PingPeerWithURL(ctx context.Context, rawURL string) (*PeerInfo, error) {
-	peer, err := d.ping(ctx, rawURL)
+	peer, err := d.ping(ctx, d.httpClient, rawURL)
 	if err != nil {
 		return nil, err
 	}
@@ -133,8 +137,26 @@ func (d *DiscoveryService) PingPeerWithURL(ctx context.Context, rawURL string) (
 	return peer, nil
 }
 
+// pingSaved asks the machine at address who it is. When a key is saved for peer, only its holder can answer: a public
+// key is no secret, so an answer that merely names it proves nothing.
+func (d *DiscoveryService) pingSaved(ctx context.Context, peer PeerInfo, address string) (*PeerInfo, error) {
+	target := d.pingURL(address)
+	if len(peer.PublicKey) == 0 {
+		return d.ping(ctx, d.httpClient, target)
+	}
+	base, err := url.Parse(target)
+	if err != nil {
+		return nil, err
+	}
+	transport := d.transport.Clone()
+	transport.TLSClientConfig = pinnedTLSConfig(address, peer)
+	pinned := *d.httpClient
+	pinned.Transport = transport
+	return d.ping(ctx, &pinned, secured(base).String())
+}
+
 // ping asks the machine at rawURL who it is and saves nothing.
-func (d *DiscoveryService) ping(ctx context.Context, rawURL string) (*PeerInfo, error) {
+func (d *DiscoveryService) ping(ctx context.Context, client *http.Client, rawURL string) (*PeerInfo, error) {
 	var remoteAddr string
 	ctx = httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{
 		GotConn: func(info httptrace.GotConnInfo) { remoteAddr = info.Conn.RemoteAddr().String() },
@@ -143,7 +165,7 @@ func (d *DiscoveryService) ping(ctx context.Context, rawURL string) (*PeerInfo, 
 	if err != nil {
 		return nil, err
 	}
-	resp, err := d.httpClient.Do(req)
+	resp, err := client.Do(req)
 	if err != nil {
 		return nil, err
 	}
@@ -237,7 +259,7 @@ func (d *DiscoveryService) refresh(ctx context.Context, peer PeerInfo) PeerInfo 
 	}
 
 	for _, target := range targets {
-		seen, err := d.ping(ctx, d.pingURL(target))
+		seen, err := d.pingSaved(ctx, peer, target)
 		if err != nil {
 			continue
 		}

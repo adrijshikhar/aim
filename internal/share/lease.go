@@ -1,22 +1,22 @@
 package share
 
 import (
-	"bytes"
+	"cmp"
 	"context"
-	"crypto/ed25519"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
-	"net"
-	"net/http"
+	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/aim-cli/aim/internal/config"
+	"github.com/aim-cli/aim/internal/logger"
 	"github.com/aim-cli/aim/internal/merge"
 	"github.com/aim-cli/aim/internal/profile"
 )
@@ -46,6 +46,8 @@ type LeaseMeta struct {
 	LenderNodeID   string    `json:"lender_node_id,omitempty"`
 	LastVerifiedAt time.Time `json:"last_verified_at,omitempty"`
 	BorrowerID     string    `json:"borrower_id,omitempty"`
+	// Filtered marks a lease whose files were filtered on arrival. Older versions installed the lender's files whole.
+	Filtered bool `json:"filtered,omitempty"`
 }
 
 type LeaseManager struct {
@@ -53,6 +55,7 @@ type LeaseManager struct {
 	aimDir      string
 	store       *ShareStore
 	NotifyFn    func(sourcePeer, leaseID string)
+	notices     sync.WaitGroup
 }
 
 func NewLeaseManager(profilesDir string) *LeaseManager {
@@ -76,6 +79,54 @@ func (m *LeaseManager) getAimDir() string {
 		return parent
 	}
 	return config.BaseDir()
+}
+
+// peerSource returns the saved peers.
+func (m *LeaseManager) peerSource() PeerSource {
+	if m.store != nil {
+		return m.store
+	}
+	return PeersIn(m.getAimDir())
+}
+
+func readLeaseMeta(path string) *LeaseMeta {
+	data, err := os.ReadFile(path) //nolint:gosec // G304: a lease file below the profiles directory
+	if err != nil {
+		return nil
+	}
+	var meta LeaseMeta
+	if json.Unmarshal(data, &meta) != nil {
+		return nil
+	}
+	return &meta
+}
+
+// verifyLender checks that the lease was signed with the key saved for its lender. The lender is found as the
+// request found it: a renewal also goes by the ID in the previous lease, for a peer that is now known otherwise.
+func (m *LeaseManager) verifyLender(sourcePeer, profileName, borrowerID string, resp *LeaseResponse, previous *LeaseMeta) error {
+	names := []string{sourcePeer}
+	if previous != nil {
+		names = append(names, previous.LenderNodeID)
+	}
+	_, lender, err := knownPeer(m.peerSource(), names...)
+	if err != nil {
+		return fmt.Errorf("lease rejected: lender %q has no pinned public key in peers.json: %w", sourcePeer, err)
+	}
+	if lender.ID != "" && resp.LenderNodeID != "" && lender.ID != resp.LenderNodeID {
+		return fmt.Errorf("security violation: lease response lender_node_id %q does not match pinned peer %q (%q)", resp.LenderNodeID, sourcePeer, lender.ID)
+	}
+	if resp.Signature == "" {
+		return fmt.Errorf("lease rejected: lender %q provided no signature", sourcePeer)
+	}
+	lenderNodeID := cmp.Or(resp.LenderNodeID, sourcePeer)
+	signed := func(lenderID, name string) bool {
+		return VerifyLeaseSignature(lender.PublicKey, resp.LeaseID, lenderID, borrowerID, name, resp.Agent,
+			resp.ExpiresAt.UTC().Format(time.RFC3339), resp.Signature)
+	}
+	if signed(lenderNodeID, profileName) || resp.ProfileName != "" && signed(lenderNodeID, resp.ProfileName) || signed(sourcePeer, profileName) {
+		return nil
+	}
+	return fmt.Errorf("lease rejected: cryptographic verification failed against pinned public key for lender %q", sourcePeer)
 }
 
 func (m *LeaseManager) InstallLease(sourcePeer, profileName string, resp *LeaseResponse) (string, error) {
@@ -167,81 +218,18 @@ func (m *LeaseManager) InstallLease(sourcePeer, profileName string, resp *LeaseR
 		}
 	}
 
-	detectedAgents := leasedAgents(resp, kept)
-
-	lenderNodeID := resp.LenderNodeID
-	if lenderNodeID == "" {
-		lenderNodeID = sourcePeer
-	}
-
-	// Verify cryptographic signature if lender has a pinned public key in peers.json
-	var pinnedPubKey ed25519.PublicKey
-	aimDir := m.getAimDir()
-	store := m.store
-	var closeStore bool
-	if store == nil && aimDir != "" {
-		store = NewStore(aimDir)
-		closeStore = true
-	}
-	var matchedPeer *PeerInfo
-	if store != nil {
-		for _, p := range matchingPeers(store.GetPeers(), sourcePeer) {
-			matchedPeer = &p
-			if len(p.PublicKey) == ed25519.PublicKeySize {
-				break
-			}
-		}
-		if closeStore {
-			_ = store.Close()
-		}
-	}
-	if matchedPeer != nil {
-		if matchedPeer.ID != "" && resp.LenderNodeID != "" && matchedPeer.ID != resp.LenderNodeID {
-			return "", fmt.Errorf("security violation: lease response lender_node_id %q does not match pinned peer %q (%q)", resp.LenderNodeID, sourcePeer, matchedPeer.ID)
-		}
-		if len(matchedPeer.PublicKey) == ed25519.PublicKeySize {
-			pinnedPubKey = matchedPeer.PublicKey
-		}
-	}
-
+	existingLease := filepath.Join(cleanTargetDir, ".aim-lease.json")
+	previous := readLeaseMeta(existingLease)
+	lenderNodeID := cmp.Or(resp.LenderNodeID, sourcePeer)
 	borrowerID := resp.BorrowerID
 	if borrowerID == "" {
 		borrowerID, _ = os.Hostname()
 	}
-
-	if store != nil {
-		if len(pinnedPubKey) != ed25519.PublicKeySize {
-			return "", fmt.Errorf("lease rejected: lender %q has no pinned public key in peers.json", sourcePeer)
-		}
-		if resp.Signature == "" {
-			return "", fmt.Errorf("lease rejected: lender %q provided no signature", sourcePeer)
-		}
-		expStr := resp.ExpiresAt.UTC().Format(time.RFC3339)
-		valid := VerifyLeaseSignature(pinnedPubKey, resp.LeaseID, lenderNodeID, borrowerID, profileName, resp.Agent, expStr, resp.Signature)
-		if !valid && resp.ProfileName != "" && resp.ProfileName != profileName {
-			valid = VerifyLeaseSignature(pinnedPubKey, resp.LeaseID, lenderNodeID, borrowerID, resp.ProfileName, resp.Agent, expStr, resp.Signature)
-		}
-		if !valid && sourcePeer != lenderNodeID {
-			valid = VerifyLeaseSignature(pinnedPubKey, resp.LeaseID, sourcePeer, borrowerID, profileName, resp.Agent, expStr, resp.Signature)
-		}
-		if !valid {
-			return "", fmt.Errorf("lease rejected: cryptographic verification failed against pinned public key for lender %q", sourcePeer)
-		}
-	} else if len(pinnedPubKey) > 0 {
-		if resp.Signature == "" {
-			return "", fmt.Errorf("lease rejected: lender %q has pinned public key but provided no signature", sourcePeer)
-		}
-		expStr := resp.ExpiresAt.UTC().Format(time.RFC3339)
-		valid := VerifyLeaseSignature(pinnedPubKey, resp.LeaseID, lenderNodeID, borrowerID, profileName, resp.Agent, expStr, resp.Signature)
-		if !valid && resp.ProfileName != "" && resp.ProfileName != profileName {
-			valid = VerifyLeaseSignature(pinnedPubKey, resp.LeaseID, lenderNodeID, borrowerID, resp.ProfileName, resp.Agent, expStr, resp.Signature)
-		}
-		if !valid && sourcePeer != lenderNodeID {
-			valid = VerifyLeaseSignature(pinnedPubKey, resp.LeaseID, sourcePeer, borrowerID, profileName, resp.Agent, expStr, resp.Signature)
-		}
-		if !valid {
-			return "", fmt.Errorf("lease rejected: cryptographic verification failed against pinned public key for lender %q", sourcePeer)
-		}
+	if err := m.verifyLender(sourcePeer, profileName, borrowerID, resp, previous); err != nil {
+		return "", err
+	}
+	if len(DetectAgentsInFiles(kept)) == 0 {
+		return "", fmt.Errorf("lease rejected: lender %q sent no login that an agent could use", sourcePeer)
 	}
 
 	meta := LeaseMeta{
@@ -249,13 +237,14 @@ func (m *LeaseManager) InstallLease(sourcePeer, profileName string, resp *LeaseR
 		SourcePeer:     sourcePeer,
 		SourceProfile:  profileName,
 		Agent:          resp.Agent,
-		Agents:         detectedAgents,
+		Agents:         leasedAgents(resp, kept),
 		GrantedAt:      time.Now(),
 		ExpiresAt:      resp.ExpiresAt,
 		Signature:      resp.Signature,
 		LenderNodeID:   lenderNodeID,
 		LastVerifiedAt: time.Now(),
 		BorrowerID:     borrowerID,
+		Filtered:       true,
 	}
 	metaData, err := json.MarshalIndent(meta, "", "  ")
 	if err != nil {
@@ -263,8 +252,19 @@ func (m *LeaseManager) InstallLease(sourcePeer, profileName string, resp *LeaseR
 	}
 
 	// Check if this is a renewal of an existing lease
-	existingLease := filepath.Join(cleanTargetDir, ".aim-lease.json")
 	if _, err := os.Stat(existingLease); err == nil {
+		// What an older version installed can hold the lender's commands and secrets, such as MCP servers in
+		// config.toml, which an agent would go on using. What this renewal does not replace goes.
+		if previous == nil || !previous.Filtered {
+			old := slices.DeleteFunc(slices.Sorted(maps.Keys(payloadRules)), func(rel string) bool {
+				_, replaced := kept[rel]
+				return replaced
+			})
+			if err := scrubFiles(cleanTargetDir, old); err != nil {
+				return "", fmt.Errorf("failed to clear the files of the earlier lease: %w", err)
+			}
+		}
+
 		// Renewal: update credential files in-place and refresh lease metadata,
 		// preserving the borrower's local conversation history, databases, and custom settings.
 		type fileBackup struct {
@@ -437,76 +437,6 @@ func (m *LeaseManager) IsLeaseExpired(localProfileName string) bool {
 		return false
 	}
 	return meta.Revoked || time.Now().After(meta.ExpiresAt)
-}
-
-// ScrubCredentials thoroughly scrubs sensitive tokens and keys from a leased profile directory.
-func (m *LeaseManager) ScrubCredentials(targetDir string) error {
-	credentialFiles := []string{
-		".claude/.credentials.json",
-		".claude/auth.json",
-		".claude.json",
-		".claude/.claude.json",
-		".codex/auth.json",
-		".codex/config.toml",
-		".config/codex/auth.json",
-		".gemini/antigravity-cli/antigravity-oauth-token",
-		".gemini/antigravity-cli/config.json",
-		".config/gcloud/application_default_credentials.json",
-		".gemini/gemini-oauth-token",
-		".gemini/oauth.json",
-		".local/share/uv/credentials/credentials.toml",
-		".local/share/uv/credentials/credentials.toml.lock",
-	}
-	var errs []error
-	for _, rel := range credentialFiles {
-		if err := scrubLentFile(targetDir, rel); err != nil {
-			errs = append(errs, err)
-		}
-	}
-	return errors.Join(errs...)
-}
-
-// scrubLentFile zeroes and removes one file of a leased profile. Launching an agent links parts of the profile,
-// such as .config, to the borrower's own home: nothing behind such a link is touched, and of a linked file only
-// the link goes.
-func scrubLentFile(targetDir, rel string) error {
-	parts := strings.Split(rel, "/")
-	p := targetDir
-	for _, dir := range parts[:len(parts)-1] {
-		p = filepath.Join(p, dir)
-		fi, err := os.Lstat(p)
-		if errors.Is(err, os.ErrNotExist) {
-			return nil
-		}
-		if err != nil {
-			return fmt.Errorf("stat %s: %w", rel, err)
-		}
-		if !fi.IsDir() {
-			return nil
-		}
-	}
-
-	p = filepath.Join(p, parts[len(parts)-1])
-	fi, err := os.Lstat(p)
-	if errors.Is(err, os.ErrNotExist) {
-		return nil
-	}
-	if err != nil {
-		return fmt.Errorf("stat %s: %w", rel, err)
-	}
-	if fi.IsDir() {
-		return nil
-	}
-	var errs []error
-	if fi.Mode().IsRegular() {
-		if err := os.WriteFile(p, make([]byte, fi.Size()), 0o600); err != nil {
-			errs = append(errs, fmt.Errorf("zero %s: %w", rel, err))
-		}
-	}
-	if err := os.Remove(p); err != nil && !errors.Is(err, os.ErrNotExist) {
-		errs = append(errs, fmt.Errorf("remove %s: %w", rel, err))
-	}
-	return errors.Join(errs...)
 }
 
 // RevokeLease marks a local profile as revoked and immediately scrubs all credentials from disk.
@@ -694,80 +624,36 @@ func (m *LeaseManager) releaseLeaseInternal(localProfileName string, onlyIfExpir
 			}
 		}
 		if meta.LeaseID != "" && meta.SourcePeer != "" {
-			m.NotifyHostLeaseReleased(meta.SourcePeer, meta.LeaseID)
+			m.notifyLender(meta)
 		}
 	}
 	return err
 }
 
-// NotifyHostLeaseReleased asynchronously notifies the host node that the borrower released the lease.
-func (m *LeaseManager) NotifyHostLeaseReleased(sourcePeer, leaseID string) {
-	if sourcePeer == "" || leaseID == "" {
-		return
-	}
+// notifyLender tells the lender in the background that a lease was given back; see WaitForNotices.
+func (m *LeaseManager) notifyLender(meta LeaseMeta) {
 	if m.NotifyFn != nil {
-		m.NotifyFn(sourcePeer, leaseID)
+		m.NotifyFn(meta.SourcePeer, meta.LeaseID)
 		return
 	}
-	go func() {
-		host, _ := os.Hostname()
-		targets := []string{sourcePeer}
-		store := m.store
-		closeStore := false
-		if store == nil {
-			store = NewStore(m.getAimDir())
-			closeStore = true
-		}
-		if closeStore {
-			defer func() { _ = store.Close() }()
-		}
-		for _, p := range matchingPeers(store.GetPeers(), sourcePeer) {
-			if p.VPNIP != "" && p.VPNIP != sourcePeer {
-				targets = append(targets, p.VPNIP)
-			}
-		}
-		if !strings.Contains(sourcePeer, ".") {
-			targets = append(targets, sourcePeer+".local")
-		}
-
-		body, _ := json.Marshal(map[string]string{
-			"lease_id":    leaseID,
-			"borrower_id": host,
+	peers := m.peerSource()
+	m.notices.Go(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+		defer cancel()
+		lender, _ := meta.Lender(peers)
+		client := NewClient(4319, peers)
+		_, _, err := AskPeer(ctx, peers, lender, 1500*time.Millisecond, func(ctx context.Context, address string) (struct{}, error) {
+			return struct{}{}, client.ReleaseLease(ctx, address, meta.LeaseID)
 		})
-		tr := &http.Transport{DisableKeepAlives: true}
-		defer tr.CloseIdleConnections()
-		client := &http.Client{
-			Timeout:   1500 * time.Millisecond,
-			Transport: tr,
+		if err != nil {
+			logger.Debug("[share] lender %q was not told that lease %s was released: %v", lender, meta.LeaseID, err)
 		}
-		for _, target := range targets {
-			cleanTarget := strings.TrimSpace(target)
-			if h, _, err := net.SplitHostPort(cleanTarget); err == nil {
-				cleanTarget = h
-			}
-			cleanTarget = strings.Trim(cleanTarget, "[]")
-			if idx := strings.IndexByte(cleanTarget, '%'); idx != -1 {
-				cleanTarget = cleanTarget[:idx]
-			}
-			if cleanTarget == "" {
-				continue
-			}
-			url := fmt.Sprintf("http://%s/api/share/lease/release", net.JoinHostPort(cleanTarget, "4319"))
-			ctx, cancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
-			req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(body))
-			if err == nil {
-				req.Header.Set("Content-Type", "application/json")
-				if resp, err := client.Do(req); err == nil {
-					_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
-					_ = resp.Body.Close()
-					cancel()
-					return // successfully notified host
-				}
-			}
-			cancel()
-		}
-	}()
+	})
 }
+
+// WaitForNotices returns once the lenders of released leases were told or could not be reached. A command that
+// releases a lease calls it, because its notices end with the process.
+func (m *LeaseManager) WaitForNotices() { m.notices.Wait() }
 
 func (m *LeaseManager) CleanExpiredLeases() (int, error) {
 	entries, err := os.ReadDir(m.profilesDir)

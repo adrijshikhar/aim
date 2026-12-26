@@ -6,10 +6,13 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"io"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -171,7 +174,7 @@ func TestLeaseManagerPathTraversalRejection(t *testing.T) {
 		ExpiresAt:   time.Now().Add(1 * time.Hour),
 		Payload: &SharePayload{
 			Files: map[string]string{
-				".claude/auth.json": base64.StdEncoding.EncodeToString([]byte(`{"token":"valid"}`)),
+				".claude/.credentials.json": base64.StdEncoding.EncodeToString([]byte(`{"claudeAiOauth":{"accessToken":"valid"}}`)),
 			},
 		},
 	}
@@ -215,7 +218,7 @@ func TestLeaseManagerPathTraversalRejection(t *testing.T) {
 		ExpiresAt:   time.Now().Add(1 * time.Hour),
 		Payload: &SharePayload{
 			Files: map[string]string{
-				".claude/auth.json": base64.StdEncoding.EncodeToString([]byte("{}")),
+				".claude/.credentials.json": base64.StdEncoding.EncodeToString([]byte("{}")),
 			},
 		},
 	}
@@ -262,6 +265,7 @@ func TestLeaseManagerCleanExpired(t *testing.T) {
 		ProfileName: "old",
 		Agent:       "claude",
 		ExpiresAt:   time.Now().Add(-10 * time.Minute), // expired
+		Payload:     &SharePayload{Files: encodeFiles(map[string]string{".claude/.credentials.json": claudeSignIn})},
 	}
 	p1, err := installTestLease(mgr, "peer1", "old", expiredResp)
 	if err != nil {
@@ -275,6 +279,7 @@ func TestLeaseManagerCleanExpired(t *testing.T) {
 		ProfileName: "current",
 		Agent:       "claude",
 		ExpiresAt:   time.Now().Add(2 * time.Hour), // active
+		Payload:     &SharePayload{Files: encodeFiles(map[string]string{".claude/.credentials.json": claudeSignIn})},
 	}
 	p2, err := installTestLease(mgr, "peer2", "current", activeResp)
 	if err != nil {
@@ -309,7 +314,7 @@ func TestLeaseManagerRenewalPreservesHistory(t *testing.T) {
 		ExpiresAt:   time.Now().Add(1 * time.Hour),
 		Payload: &SharePayload{
 			Files: map[string]string{
-				".claude/auth.json": base64.StdEncoding.EncodeToString([]byte(`{"token":"initial"}`)),
+				".claude/.credentials.json": base64.StdEncoding.EncodeToString([]byte(`{"claudeAiOauth":{"accessToken":"initial"}}`)),
 			},
 		},
 	}
@@ -334,7 +339,7 @@ func TestLeaseManagerRenewalPreservesHistory(t *testing.T) {
 		ExpiresAt:   time.Now().Add(4 * time.Hour),
 		Payload: &SharePayload{
 			Files: map[string]string{
-				".claude/auth.json": base64.StdEncoding.EncodeToString([]byte(`{"token":"renewed"}`)),
+				".claude/.credentials.json": base64.StdEncoding.EncodeToString([]byte(`{"claudeAiOauth":{"accessToken":"renewed"}}`)),
 			},
 		},
 	}
@@ -356,7 +361,7 @@ func TestLeaseManagerRenewalPreservesHistory(t *testing.T) {
 	}
 
 	// Verify token was updated
-	authData, _ := os.ReadFile(filepath.Join(profilePath, ".claude", "auth.json"))
+	authData, _ := os.ReadFile(filepath.Join(profilePath, ".claude", ".credentials.json"))
 	if !strings.Contains(string(authData), "renewed") {
 		t.Fatalf("expected updated token in auth.json, got: %s", string(authData))
 	}
@@ -374,7 +379,7 @@ func TestLeaseManagerRenewalAtomicRollbackOnFailure(t *testing.T) {
 		ExpiresAt:   initialExpiry,
 		Payload: &SharePayload{
 			Files: map[string]string{
-				".claude/auth.json": base64.StdEncoding.EncodeToString([]byte(`{"token":"initial_safe"}`)),
+				".claude/.credentials.json": base64.StdEncoding.EncodeToString([]byte(`{"claudeAiOauth":{"accessToken":"initial_safe"}}`)),
 			},
 		},
 	}
@@ -403,8 +408,8 @@ func TestLeaseManagerRenewalAtomicRollbackOnFailure(t *testing.T) {
 		ExpiresAt:   time.Now().Add(10 * time.Hour),
 		Payload: &SharePayload{
 			Files: map[string]string{
-				".claude/auth.json": base64.StdEncoding.EncodeToString([]byte(`{"token":"uncommitted_change"}`)),
-				".codex/auth.json":  base64.StdEncoding.EncodeToString([]byte(`{"token":"should_fail"}`)),
+				".claude/.credentials.json": base64.StdEncoding.EncodeToString([]byte(`{"claudeAiOauth":{"accessToken":"uncommitted_change"}}`)),
+				".codex/auth.json":          base64.StdEncoding.EncodeToString([]byte(`{"tokens":{"access_token":"should_fail"}}`)),
 			},
 		},
 	}
@@ -414,16 +419,16 @@ func TestLeaseManagerRenewalAtomicRollbackOnFailure(t *testing.T) {
 		t.Fatalf("expected InstallLease to fail on unwritable dir, but it succeeded")
 	}
 
-	// Verify original .claude/auth.json remains completely intact with original credentials
-	authData, err := os.ReadFile(filepath.Join(profilePath, ".claude", "auth.json"))
+	// Verify original .claude/.credentials.json remains completely intact with original credentials
+	authData, err := os.ReadFile(filepath.Join(profilePath, ".claude", ".credentials.json"))
 	if err != nil {
-		t.Fatalf("failed to read auth.json: %v", err)
+		t.Fatalf("failed to read .credentials.json: %v", err)
 	}
 	if !strings.Contains(string(authData), "initial_safe") {
-		t.Fatalf("expected auth.json to retain initial credentials, got: %s", string(authData))
+		t.Fatalf("expected .credentials.json to retain initial credentials, got: %s", string(authData))
 	}
 	if strings.Contains(string(authData), "uncommitted_change") {
-		t.Fatalf("auth.json contains uncommitted renewal change after failure")
+		t.Fatalf(".credentials.json contains uncommitted renewal change after failure")
 	}
 
 	// Verify .aim-lease.json was NOT updated to the new expiry or ID
@@ -461,7 +466,7 @@ func TestLeaseManagerConcurrentRenewals(t *testing.T) {
 		ExpiresAt:   time.Now().Add(1 * time.Hour),
 		Payload: &SharePayload{
 			Files: map[string]string{
-				".claude/auth.json": base64.StdEncoding.EncodeToString([]byte(`{"token":"initial"}`)),
+				".claude/.credentials.json": base64.StdEncoding.EncodeToString([]byte(`{"claudeAiOauth":{"accessToken":"initial"}}`)),
 			},
 		},
 	}
@@ -486,7 +491,7 @@ func TestLeaseManagerConcurrentRenewals(t *testing.T) {
 				ExpiresAt:   time.Now().Add(time.Duration(workerID+1) * time.Hour),
 				Payload: &SharePayload{
 					Files: map[string]string{
-						".claude/auth.json": base64.StdEncoding.EncodeToString([]byte(fmt.Sprintf(`{"token":"token_%d"}`, workerID))),
+						".claude/.credentials.json": base64.StdEncoding.EncodeToString([]byte(fmt.Sprintf(`{"claudeAiOauth":{"accessToken":"token_%d"}}`, workerID))),
 					},
 				},
 			}
@@ -641,7 +646,7 @@ func TestLeaseManager_SignatureRecordingAndPinnedVerification(t *testing.T) {
 		BorrowerID:   borrowerID,
 		Payload: &SharePayload{
 			Files: map[string]string{
-				".claude/.credentials.json": base64.StdEncoding.EncodeToString([]byte(`{"token":"secret"}`)),
+				".claude/.credentials.json": base64.StdEncoding.EncodeToString([]byte(`{"claudeAiOauth":{"accessToken":"secret"}}`)),
 			},
 		},
 	}
@@ -804,7 +809,7 @@ func TestLeaseManager_RejectsMismatchedLenderNodeID(t *testing.T) {
 		BorrowerID:   borrowerID,
 		Payload: &SharePayload{
 			Files: map[string]string{
-				".claude/.credentials.json": base64.StdEncoding.EncodeToString([]byte(`{"token":"spoofed"}`)),
+				".claude/.credentials.json": base64.StdEncoding.EncodeToString([]byte(`{"claudeAiOauth":{"accessToken":"spoofed"}}`)),
 			},
 		},
 	}
@@ -962,5 +967,73 @@ func TestLeaseManager_ScrubCredentials_ReturnsErrorOnUnremovable(t *testing.T) {
 
 	if err := mgr.RevokeLease("peer-a:ro"); err == nil {
 		t.Fatalf("expected RevokeLease to return error when credential scrub fails")
+	}
+}
+
+// A peer can be added again under another name while a lease from it still runs under the old one.
+func TestInstallLease_RenewsFromALenderKnownByAnotherName(t *testing.T) {
+	mgr, _ := setupTestLeaseManager(t)
+	files := map[string]string{".codex/auth.json": fakeCodexLogin}
+	renew := func(leaseID string, key ed25519.PrivateKey) error {
+		resp := leaseWith(leaseID, "codex", nil, files)
+		resp.LenderNodeID, resp.BorrowerID = "bobs-node", "borrower"
+		resp.Signature = SignLease(key, leaseID, "bobs-node", "borrower", "work", "codex", resp.ExpiresAt.UTC().Format(time.RFC3339))
+		_, err := mgr.InstallLease("10.0.0.5", "work", resp)
+		return err
+	}
+	_, other := newKey(t)
+	store := NewStore(mgr.getAimDir())
+	defer func() { _ = store.Close() }()
+	if err := store.SavePeer(PeerInfo{ID: "bobs-node", HostName: "bobs-mac", VPNIP: "10.0.0.5", PublicKey: testLenderPub}); err != nil {
+		t.Fatal(err)
+	}
+	if err := renew("ls-1", testLenderPriv); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.DeletePeer("10.0.0.5"); err != nil {
+		t.Fatal(err)
+	}
+	if err := renew("ls-2", testLenderPriv); err == nil || !strings.Contains(err.Error(), "no pinned public key") {
+		t.Errorf("a lender nobody knows: error = %v", err)
+	}
+	if err := store.SavePeer(PeerInfo{ID: "bobs-node", HostName: "bobs-mac", VPNIP: "10.0.0.9", PublicKey: testLenderPub}); err != nil {
+		t.Fatal(err)
+	}
+	if err := renew("ls-3", testLenderPriv); err != nil {
+		t.Errorf("renewal after the address changed: %v", err)
+	}
+	if err := renew("ls-4", other); err == nil {
+		t.Error("accepted a lease signed with another key")
+	}
+}
+
+// The notice must have left when the command ends, and go to the lender alone.
+func TestReleaseLease_TellsTheLenderOverTLS(t *testing.T) {
+	mgr, _ := setupTestLeaseManager(t)
+	mgr.NotifyFn = nil
+	pub, priv := newKey(t)
+	var told atomic.Value
+	addr, _ := startTLSPeer(t, certificateFor(t, pub, priv), func(_ http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		told.Store(r.URL.Path + " " + string(body))
+	})
+	store := NewStore(mgr.getAimDir())
+	defer func() { _ = store.Close() }()
+	if err := store.SavePeer(PeerInfo{ID: "lender", HostName: "lender", VPNIP: addr, PublicKey: pub}); err != nil {
+		t.Fatal(err)
+	}
+	resp := leaseWith("ls-1", "codex", nil, map[string]string{".codex/auth.json": fakeCodexLogin})
+	resp.LenderNodeID, resp.BorrowerID = "lender", "borrower"
+	resp.Signature = SignLease(priv, "ls-1", "lender", "borrower", "work", "codex", resp.ExpiresAt.UTC().Format(time.RFC3339))
+	name, err := mgr.InstallLease("lender", "work", resp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := mgr.ReleaseLease(name); err != nil {
+		t.Fatal(err)
+	}
+	mgr.WaitForNotices()
+	if got, _ := told.Load().(string); !strings.HasPrefix(got, "/api/share/lease/release ") || !strings.Contains(got, `"lease_id":"ls-1"`) {
+		t.Errorf("the lender was told %q", got)
 	}
 }

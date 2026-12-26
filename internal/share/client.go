@@ -3,6 +3,7 @@ package share
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -54,12 +55,8 @@ func (c *Client) resolveBaseURL(target string) string {
 }
 
 func (c *Client) RequestLease(ctx context.Context, peerIP, profile, agent string, hours int) (*LeaseResponse, error) {
-	requesterID, _ := os.Hostname()
-	if requesterID == "" {
-		requesterID = "local-node"
-	}
 	reqBody := LeaseRequest{
-		RequesterID:    requesterID,
+		RequesterID:    localNodeName(),
 		RequesterIP:    peerIP,
 		ProfileName:    profile,
 		Agent:          agent,
@@ -71,6 +68,12 @@ func (c *Client) RequestLease(ctx context.Context, peerIP, profile, agent string
 	}
 
 	resp, err := c.sendPinned(ctx, peerIP, http.MethodPost, "/api/share/request", data)
+	if lost, ok := errors.AsType[*unreachableError](err); ok && lost.connected {
+		// The lender may have granted the lease already. Asking again would make it grant another one, so this is
+		// no unreachableError, after which AskPeer would try the next address.
+		return nil, fmt.Errorf("the connection to %s was lost before its answer arrived (%v), so the request may have been received; "+
+			"check with your teammate before you ask again", lost.host, lost.cause)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -132,6 +135,35 @@ func (c *Client) CancelLeaseRequest(ctx context.Context, peerIP, requestID strin
 		return fmt.Errorf("remote host returned %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
 	}
 	return nil
+}
+
+// ReleaseLease tells the lender that a lease was given back.
+func (c *Client) ReleaseLease(ctx context.Context, peerIP, leaseID string) error {
+	data, err := json.Marshal(map[string]string{"lease_id": leaseID, "borrower_id": localNodeName()})
+	if err != nil {
+		return err
+	}
+	resp, err := c.sendPinned(ctx, peerIP, http.MethodPost, "/api/share/lease/release", data)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = resp.Body.Close() }()
+	switch {
+	case resp.StatusCode == http.StatusOK:
+		return nil
+	case resp.StatusCode >= http.StatusInternalServerError:
+		return fmt.Errorf("%w: host returned status %s", errUnavailable, resp.Status)
+	default:
+		return fmt.Errorf("host returned status %s", resp.Status)
+	}
+}
+
+// localNodeName is how this machine introduces itself to a lender.
+func localNodeName() string {
+	if name, err := os.Hostname(); err == nil && name != "" {
+		return name
+	}
+	return "local-node"
 }
 
 type LeaseStatusResponse struct {

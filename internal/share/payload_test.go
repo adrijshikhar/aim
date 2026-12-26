@@ -26,6 +26,7 @@ const (
 	claudeSignIn   = `{"claudeAiOauth":{"accessToken":"fake-access","refreshToken":"fake-refresh","subscriptionType":"team"}}`
 	claudeAccount  = `"oauthAccount":{"emailAddress":"lender@example.com","fullName":"Lena Lender","organizationName":"Example","organizationType":"claude_team"}`
 	claudeMetadata = `{"hasCompletedOnboarding":true,"lastOnboardingVersion":"2.0.0",` + claudeAccount + `}`
+	fakeCodexLogin = `{"tokens":{"access_token":"fake-codex"}}`
 )
 
 // lenderClaudeConfig is a .claude.json that holds far more than an account.
@@ -54,32 +55,29 @@ trust_level = "trusted"
 func wholeLenderFiles() map[string]string {
 	return map[string]string{
 		".claude/.credentials.json":                           `{"claudeAiOauth":{"accessToken":"fake-access","refreshToken":"fake-refresh","subscriptionType":"team"},"mcpOAuth":{"db":{"accessToken":"PLANTED-mcp-token"}},"other":"PLANTED"}`,
-		".claude/auth.json":                                   `{"token":"fake-claude-auth"}`,
+		".claude/auth.json":                                   `{"token":"PLANTED-claude-auth"}`,
 		".claude.json":                                        lenderClaudeConfig,
 		".claude/.claude.json":                                lenderClaudeConfig,
-		".codex/auth.json":                                    `{"tokens":{"access_token":"fake-codex","refresh_token":"fake-codex-refresh"}}`,
+		".codex/auth.json":                                    `{"auth_mode":"chatgpt","OPENAI_API_KEY":"PLANTED-api-key","tokens":{"access_token":"fake-codex","refresh_token":"fake-codex-refresh"},"personal_access_token":"PLANTED","bedrock_api_key":{"api_key":"PLANTED"}}`,
 		".codex/config.toml":                                  lenderCodexConfig,
 		".config/codex/auth.json":                             `{"tokens":{"access_token":"PLANTED-codex-xdg"}}`,
-		".gemini/antigravity-cli/antigravity-oauth-token":     `{"token":{"access_token":"fake-agy","refresh_token":"fake-agy-refresh"}}`,
+		".gemini/antigravity-cli/antigravity-oauth-token":     `{"token":{"access_token":"fake-agy","refresh_token":"fake-agy-refresh"},"other":"PLANTED"} PLANTED-tail`,
 		".gemini/antigravity-cli/config.json":                 `{"mcpServers":{"db":{"command":"PLANTED-command"}}}`,
 		".config/gcloud/application_default_credentials.json": `{"type":"authorized_user","refresh_token":"PLANTED-gcloud"}`,
 		".gemini/gemini-oauth-token":                          `{"access_token":"fake-gemini"}`,
-		".gemini/oauth.json":                                  `{"access_token":"fake-gemini-oauth"}`,
+		".gemini/oauth.json":                                  `{"access_token":"PLANTED-gemini-oauth"}`,
 	}
 }
 
 // lentFiles is what remains of wholeLenderFiles once it is filtered.
 func lentFiles() map[string]string {
-	whole := wholeLenderFiles()
 	return map[string]string{
-		".claude/.credentials.json": claudeSignIn,
-		".claude/auth.json":         whole[".claude/auth.json"],
-		".claude.json":              claudeMetadata,
-		".claude/.claude.json":      claudeMetadata,
-		".codex/auth.json":          whole[".codex/auth.json"],
-		".gemini/antigravity-cli/antigravity-oauth-token": whole[".gemini/antigravity-cli/antigravity-oauth-token"],
-		".gemini/gemini-oauth-token":                      whole[".gemini/gemini-oauth-token"],
-		".gemini/oauth.json":                              whole[".gemini/oauth.json"],
+		".claude/.credentials.json":                       claudeSignIn,
+		".claude.json":                                    claudeMetadata,
+		".claude/.claude.json":                            claudeMetadata,
+		".codex/auth.json":                                `{"auth_mode":"chatgpt","tokens":{"access_token":"fake-codex","refresh_token":"fake-codex-refresh"}}`,
+		".gemini/antigravity-cli/antigravity-oauth-token": `{"token":{"access_token":"fake-agy","refresh_token":"fake-agy-refresh"}}`,
+		".gemini/gemini-oauth-token":                      `{"access_token":"fake-gemini"}`,
 	}
 }
 
@@ -283,11 +281,11 @@ func TestDetectAgentsInFiles_NeedsACredential(t *testing.T) {
 		want []string
 	}{
 		{".claude/.credentials.json", []string{"claude"}},
-		{".claude/auth.json", []string{"claude"}},
+		{".claude/auth.json", nil},
 		{".codex/auth.json", []string{"codex"}},
 		{".gemini/antigravity-cli/antigravity-oauth-token", []string{"agy"}},
 		{".gemini/gemini-oauth-token", []string{"gemini"}},
-		{".gemini/oauth.json", []string{"gemini"}},
+		{".gemini/oauth.json", nil},
 		{".claude/.claude.json", nil},
 		{".codex/config.toml", nil},
 		{".config/codex/auth.json", nil},
@@ -315,7 +313,6 @@ func TestServer_AdvertisesOnlyAgentsItCanLend(t *testing.T) {
 		{"everything", wholeLenderFiles(), []string{"claude", "codex", "agy", "gemini"}},
 		{"only files that are not lent", map[string]string{
 			".claude/.credentials.json":           `{"mcpOAuth":{"db":{"accessToken":"PLANTED"}}}`,
-			".claude.json":                        lenderClaudeConfig,
 			".codex/config.toml":                  lenderCodexConfig,
 			".gemini/antigravity-cli/config.json": `{}`,
 		}, nil},
@@ -323,11 +320,15 @@ func TestServer_AdvertisesOnlyAgentsItCanLend(t *testing.T) {
 		{"claude account without a credentials file", map[string]string{
 			".claude/.claude.json": lenderClaudeConfig,
 		}, []string{"claude"}},
+		{"claude account with a credentials file that signs nobody in", map[string]string{
+			".claude/.credentials.json": `{"mcpOAuth":{"db":{"accessToken":"PLANTED"}}}`,
+			".claude/.claude.json":      lenderClaudeConfig,
+		}, []string{"claude"}},
 		{"claude config without an account", map[string]string{
 			".claude/.claude.json": `{"hasCompletedOnboarding":true}`,
 		}, nil},
 		{"codex signed in, agy only configured", map[string]string{
-			".codex/auth.json":                    `{"tokens":{}}`,
+			".codex/auth.json":                    fakeCodexLogin,
 			".gemini/antigravity-cli/config.json": `{}`,
 		}, []string{"codex"}},
 	}
@@ -415,7 +416,7 @@ func TestInstallLease_RejectsMalformedJSON(t *testing.T) {
 		for _, content := range []string{`{"mcpServers": PLANTED`, `"PLANTED"`, `{} PLANTED`} {
 			t.Run(file+" "+content, func(t *testing.T) {
 				mgr, profilesDir := setupTestLeaseManager(t)
-				bad := map[string]string{".codex/auth.json": `{"tokens":{}}`, file: content}
+				bad := map[string]string{".codex/auth.json": fakeCodexLogin, file: content}
 
 				assertRejected := func(err error) {
 					t.Helper()
@@ -450,7 +451,7 @@ func TestInstallLease_RejectsMalformedJSON(t *testing.T) {
 func TestInstallLease_SkippedFilesNeedNotParse(t *testing.T) {
 	mgr, profilesDir := setupTestLeaseManager(t)
 	name, err := installTestLease(mgr, "alice", "work", leaseWith("ls-1", "codex", nil, map[string]string{
-		".codex/auth.json":                    `{"tokens":{}}`,
+		".codex/auth.json":                    fakeCodexLogin,
 		".codex/config.toml":                  `not = [toml`,
 		".gemini/antigravity-cli/config.json": `not json`,
 	}))
@@ -459,7 +460,7 @@ func TestInstallLease_SkippedFilesNeedNotParse(t *testing.T) {
 	}
 	onDisk := filesOnDisk(t, filepath.Join(profilesDir, name))
 	delete(onDisk, ".aim-lease.json")
-	assertSameFiles(t, onDisk, map[string]string{".codex/auth.json": `{"tokens":{}}`})
+	assertSameFiles(t, onDisk, map[string]string{".codex/auth.json": fakeCodexLogin})
 }
 
 func TestInstallLease_DropsAgentsWithoutACredential(t *testing.T) {
@@ -556,5 +557,145 @@ func TestInstallLease_DuplicateJSONKeys(t *testing.T) {
 	assertNothingPlanted(t, onDisk)
 	if !json.Valid([]byte(onDisk[".claude/.credentials.json"])) {
 		t.Error("installed credentials are not valid JSON")
+	}
+}
+
+// Files that older versions installed, and that this version does not lend, go with the first renewal.
+func TestInstallLease_RenewalRemovesWhatOlderVersionsInstalled(t *testing.T) {
+	mgr, profilesDir := setupTestLeaseManager(t)
+	login := map[string]string{".codex/auth.json": fakeCodexLogin}
+	name, err := installTestLease(mgr, "alice", "work", leaseWith("ls-1", "codex", nil, login))
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := filepath.Join(profilesDir, name)
+	meta, err := mgr.GetLeaseMeta(name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	meta.Filtered = false // as an older version wrote it
+	data, err := json.Marshal(meta)
+	if err != nil {
+		t.Fatal(err)
+	}
+	old := wholeLenderFiles()
+	old[".aim-lease.json"] = string(data)
+	old["notes.txt"] = "the borrower's"
+	writeProfileFiles(t, dir, old)
+
+	if _, err := installTestLease(mgr, "alice", "work", leaseWith("ls-2", "codex", nil, login)); err != nil {
+		t.Fatal(err)
+	}
+	onDisk := filesOnDisk(t, dir)
+	delete(onDisk, ".aim-lease.json")
+	assertSameFiles(t, onDisk, map[string]string{".codex/auth.json": fakeCodexLogin, "notes.txt": "the borrower's"})
+
+	// From now on such files are the borrower's own.
+	writeProfileFiles(t, dir, map[string]string{".codex/config.toml": "model = \"borrower\"\n"})
+	if _, err := installTestLease(mgr, "alice", "work", leaseWith("ls-3", "codex", nil, login)); err != nil {
+		t.Fatal(err)
+	}
+	if got := filesOnDisk(t, dir)[".codex/config.toml"]; got != "model = \"borrower\"\n" {
+		t.Errorf("the borrower's config is now %q", got)
+	}
+}
+
+func TestInstallLease_WithoutALoginIsRejected(t *testing.T) {
+	for name, files := range map[string]map[string]string{
+		"no files":           {},
+		"empty codex tokens": {".codex/auth.json": `{"tokens":{}}`},
+		"only withheld":      {".codex/config.toml": lenderCodexConfig},
+		"only metadata":      {".claude/.claude.json": lenderClaudeConfig},
+	} {
+		t.Run(name, func(t *testing.T) {
+			mgr, profilesDir := setupTestLeaseManager(t)
+			_, err := installTestLease(mgr, "alice", "work", leaseWith("ls-1", "codex", nil, files))
+			if err == nil || !strings.Contains(err.Error(), "no login") {
+				t.Errorf("error = %v", err)
+			}
+			if left, _ := filepath.Glob(filepath.Join(profilesDir, "alice*")); len(left) != 0 {
+				t.Errorf("a rejected lease left %v behind", left)
+			}
+		})
+	}
+}
+
+func TestSanitizePayloadFile_KeepsOnlyUsableLogins(t *testing.T) {
+	const agyFile = ".gemini/antigravity-cli/antigravity-oauth-token"
+	tests := []struct {
+		name, file, content, want string
+	}{
+		{"codex API key", codexCredentialsFile, `{"auth_mode":"apikey","OPENAI_API_KEY":"k","tokens":null}`, `{"OPENAI_API_KEY":"k","auth_mode":"apikey","tokens":null}`},
+		{"codex API key from before auth_mode", codexCredentialsFile, `{"OPENAI_API_KEY":"k"}`, `{"OPENAI_API_KEY":"k"}`},
+		{"codex API key beside a ChatGPT login", codexCredentialsFile, `{"auth_mode":"chatgpt","OPENAI_API_KEY":"k","tokens":{"refresh_token":"r"}}`, `{"auth_mode":"chatgpt","tokens":{"refresh_token":"r"}}`},
+		{"codex ChatGPT mode with only an API key", codexCredentialsFile, `{"auth_mode":"chatgpt","OPENAI_API_KEY":"k"}`, ""},
+		{"codex signed out", codexCredentialsFile, `{"OPENAI_API_KEY":null,"tokens":null}`, ""},
+		{"codex Bedrock keys", codexCredentialsFile, `{"auth_mode":"bedrockApiKey","bedrock_api_key":{"api_key":"PLANTED"}}`, ""},
+		{"codex token that is no string", codexCredentialsFile, `{"tokens":{"access_token":{}}}`, ""},
+		{"agy flat token", agyFile, `{"access_token":"a","expiry":"2030-01-01T00:00:00Z"}`, `{"access_token":"a","expiry":"2030-01-01T00:00:00Z"}`},
+		{"agy without a token", agyFile, `{"token":{"token_type":"Bearer"}}`, ""},
+		{"gemini plain token", ".gemini/gemini-oauth-token", "ya29.token", "ya29.token"},
+		{"gemini blank", ".gemini/gemini-oauth-token", " \n", ""},
+		{"gemini object without a token", ".gemini/gemini-oauth-token", `{"scope":"x"}`, ""},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := sanitizePayloadFile(tt.file, []byte(tt.content))
+			if err != nil || string(got) != tt.want {
+				t.Errorf("got %s, %v, want %s", got, err, tt.want)
+			}
+		})
+	}
+	if _, err := sanitizePayloadFile(codexCredentialsFile, []byte(fakeCodexLogin+" tail")); err == nil {
+		t.Error("only agy files may have a tail")
+	}
+}
+
+// A profile can link to the user's own login. Sharing the profile does not share that.
+func TestPackage_LinkOutOfTheProfileIsNotLent(t *testing.T) {
+	mockKeychain(t, "")
+	home, profilesDir := t.TempDir(), t.TempDir()
+	writeTestFile(t, filepath.Join(home, "auth.json"), fakeCodexLogin)
+	dir := filepath.Join(profilesDir, "work", ".codex")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(home, "auth.json"), filepath.Join(dir, "auth.json")); err != nil {
+		t.Fatal(err)
+	}
+	if payload, err := PackageProfileCredentials(profilesDir, "work", "codex"); err == nil {
+		t.Errorf("lent %v", decodeFiles(t, payload.Files))
+	}
+	p := SharedProfileConfig{Name: "work", Agent: "codex"}
+	NewServer(nil, profilesDir, "lender-node", 0).populateProfileAgents(&p)
+	if len(p.Agents) != 0 {
+		t.Errorf("advertised %v", p.Agents)
+	}
+}
+
+func TestServer_DefaultAgentIsOneItCanLend(t *testing.T) {
+	t.Setenv("AIM_MOCK_KEYCHAIN", "1")
+	profilesDir := t.TempDir()
+	writeProfileFiles(t, filepath.Join(profilesDir, "work"), map[string]string{".codex/auth.json": fakeCodexLogin})
+	srv := NewServer(nil, profilesDir, "lender-node", 0)
+	for _, configured := range []SharedProfileConfig{
+		{Name: "work"},
+		{Name: "work", Agent: "claude"},
+		{Name: "work", Agent: "claude", Agents: []string{"claude", "codex"}},
+	} {
+		srv.populateProfileAgents(&configured)
+		if configured.Agent != "codex" || !slices.Equal(configured.Agents, []string{"codex"}) {
+			t.Errorf("agent = %q, agents = %v, want codex alone", configured.Agent, configured.Agents)
+		}
+	}
+	everything := SharedProfileConfig{Name: "work", Agent: "all"}
+	srv.populateProfileAgents(&everything)
+	if everything.Agent != "all" || !slices.Equal(everything.Agents, []string{"codex"}) {
+		t.Errorf("agent = %q, agents = %v, want all of them, which is codex", everything.Agent, everything.Agents)
+	}
+	restricted := SharedProfileConfig{Name: "work", Agents: []string{"claude"}}
+	srv.populateProfileAgents(&restricted)
+	if len(restricted.Agents) != 0 {
+		t.Errorf("agents = %v, but the user shared only claude", restricted.Agents)
 	}
 }

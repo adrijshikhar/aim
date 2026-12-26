@@ -8,7 +8,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
-	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -116,7 +115,7 @@ func TestShareRenewCommand_WithMockServer(t *testing.T) {
 	}
 
 	var tsAddr string
-	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	tsAddr = startTLSLender(t, priv, func(w http.ResponseWriter, r *http.Request) {
 		mu.Lock()
 		defer mu.Unlock()
 
@@ -188,9 +187,7 @@ func TestShareRenewCommand_WithMockServer(t *testing.T) {
 		}
 
 		http.NotFound(w, r)
-	}))
-	defer ts.Close()
-	tsAddr = ts.Listener.Addr().String()
+	})
 
 	tempDir := t.TempDir()
 	t.Setenv("AIM_HOME", tempDir)
@@ -270,7 +267,7 @@ func TestShareRenewCommand_WithMockServer(t *testing.T) {
 	cmd = newShareCmd(reg, pm)
 	cmd.SetOut(buf)
 	cmd.SetErr(buf)
-	peerArg := fmt.Sprintf("%s:work", ts.Listener.Addr().String())
+	peerArg := fmt.Sprintf("%s:work", tsAddr)
 	cmd.SetArgs([]string{"renew", peerArg, "--hours", "3"})
 
 	if err := cmd.Execute(); err != nil {
@@ -285,7 +282,7 @@ func TestShareRenewCommand_WithMockServer(t *testing.T) {
 	cmd = newShareCmd(reg, pm)
 	cmd.SetOut(buf)
 	cmd.SetErr(buf)
-	pendingArg := fmt.Sprintf("%s:pending-work", ts.Listener.Addr().String())
+	pendingArg := fmt.Sprintf("%s:pending-work", tsAddr)
 	cmd.SetArgs([]string{"renew", pendingArg})
 
 	if err := cmd.Execute(); err != nil {
@@ -317,7 +314,7 @@ func TestShareRenewCommand_WithMockServer(t *testing.T) {
 	cmd = newShareCmd(reg, pm)
 	cmd.SetOut(buf)
 	cmd.SetErr(buf)
-	deniedArg := fmt.Sprintf("%s:denied-work", ts.Listener.Addr().String())
+	deniedArg := fmt.Sprintf("%s:denied-work", tsAddr)
 	cmd.SetArgs([]string{"renew", deniedArg})
 
 	if err := cmd.Execute(); err == nil {
@@ -331,7 +328,7 @@ func TestShareRenewCommand_WithMockServer(t *testing.T) {
 	cmd = newShareCmd(reg, pm)
 	cmd.SetOut(buf)
 	cmd.SetErr(buf)
-	slashArg := fmt.Sprintf("%s/work", ts.Listener.Addr().String())
+	slashArg := fmt.Sprintf("%s/work", tsAddr)
 	cmd.SetArgs([]string{"renew", slashArg})
 
 	if err := cmd.Execute(); err != nil {

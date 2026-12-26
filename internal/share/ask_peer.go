@@ -15,6 +15,8 @@ import (
 type unreachableError struct {
 	host  string
 	cause error
+	// connected is set when the connection stood, so that the peer may have received the request.
+	connected bool
 }
 
 func (e *unreachableError) Error() string {
@@ -49,6 +51,9 @@ func AskPeer[T any](ctx context.Context, peers PeerSource, name string, timeout 
 		if ctx.Err() != nil {
 			break
 		}
+	}
+	if failure == nil {
+		failure = fmt.Errorf("no address is known for peer %q", name)
 	}
 	return none, "", failure
 }
@@ -92,10 +97,25 @@ func (m *LeaseMeta) Lender(peers PeerSource) (string, ed25519.PublicKey) {
 // KnownPeer returns the first of names that a key is saved for, and that key. Without one it returns the first name
 // that is not empty, and no key.
 func KnownPeer(peers PeerSource, names ...string) (string, ed25519.PublicKey) {
-	for _, name := range names {
-		if peer, err := pinnedPeer(peers, name); err == nil {
-			return name, peer.PublicKey
-		}
+	name, peer, err := knownPeer(peers, names...)
+	if err != nil {
+		return cmp.Or(names...), nil
 	}
-	return cmp.Or(names...), nil
+	return name, peer.PublicKey
+}
+
+// knownPeer is KnownPeer that returns the whole entry, or why there is none for the first name.
+func knownPeer(peers PeerSource, names ...string) (string, PeerInfo, error) {
+	var failure error
+	for _, name := range names {
+		if name == "" {
+			continue
+		}
+		peer, err := pinnedPeer(peers, name)
+		if err == nil {
+			return name, peer, nil
+		}
+		failure = cmp.Or(failure, err)
+	}
+	return "", PeerInfo{}, cmp.Or(failure, ErrPeerNotPinned)
 }

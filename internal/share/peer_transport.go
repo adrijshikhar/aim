@@ -9,9 +9,11 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"net/http/httptrace"
 	"net/url"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 )
 
 // Reasons to refuse a peer. Trying another address or another protocol does not
@@ -82,7 +84,7 @@ func pinnedPeer(source PeerSource, target string) (PeerInfo, error) {
 	}
 	return PeerInfo{}, &peerTrustError{ErrPeerNotPinned, fmt.Sprintf(
 		"no identity key is saved for %s, so aim cannot verify who answers and sent nothing; "+
-			"run 'aim share peer add %s' first and compare the key fingerprint with your teammate", name, name)}
+			"run 'aim share peer add %s' first and compare the key fingerprint with your teammate", name, ShellWord(name))}
 }
 
 // peerName is target as the user knows it: without the scheme and path of a URL.
@@ -102,7 +104,7 @@ func keyMismatchError(name string, peer PeerInfo, presented ed25519.PublicKey) e
 		"SECURITY WARNING: possible interception. The machine answering as %s has the wrong identity key, so the request was not sent. "+
 			"Expected %s but got %s. Ask your teammate for their fingerprint in person or by phone. "+
 			"Only if they confirm that their key changed, run 'aim share peer rm %s' and then 'aim share peer add %s'",
-		name, KeyFingerprint(peer.PublicKey), shown, peer.label(), name)}
+		name, KeyFingerprint(peer.PublicKey), shown, ShellWord(peer.label()), ShellWord(name))}
 }
 
 func plainOnlyError(name string) error {
@@ -134,18 +136,18 @@ func pinnedTLSConfig(name string, peer PeerInfo) *tls.Config {
 	}
 }
 
-// sendPinned sends a request to a peer. A peer on another machine gets it over TLS pinned to its key, or not at
-// all: answers can hold credentials, a request ID is enough to collect them, and a forged lease status would end
-// a lease.
+// sendPinned sends a request to a peer. A peer with a saved key gets it over TLS pinned to that key, or not at all:
+// answers can hold credentials, a request ID is enough to collect them, and a forged lease status would end a lease.
+// Plain HTTP is left for this machine's own loopback, and only while no saved peer goes by that address.
 func (c *Client) sendPinned(ctx context.Context, target, method, path string, body []byte) (*http.Response, error) {
 	base, err := url.Parse(c.resolveBaseURL(target))
 	if err != nil {
 		return nil, fmt.Errorf("invalid peer address: %w", err)
 	}
-	if base.Scheme == "http" && isLoopbackHost(base.Hostname()) {
+	peer, err := pinnedPeer(c.peers, target)
+	if errors.Is(err, ErrPeerNotPinned) && base.Scheme == "http" && isLoopbackHost(base.Hostname()) {
 		return c.send(ctx, base, nil, method, path, body)
 	}
-	peer, err := pinnedPeer(c.peers, target)
 	if err != nil {
 		return nil, err
 	}
@@ -154,6 +156,10 @@ func (c *Client) sendPinned(ctx context.Context, target, method, path string, bo
 
 // send makes one request to base. A nil tlsConfig means the protocol's usual rules.
 func (c *Client) send(ctx context.Context, base *url.URL, tlsConfig *tls.Config, method, path string, body []byte) (*http.Response, error) {
+	var connected atomic.Bool
+	ctx = httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{
+		GotConn: func(httptrace.GotConnInfo) { connected.Store(true) }, // after the TLS handshake
+	})
 	req, err := http.NewRequestWithContext(ctx, method, base.String()+path, bytes.NewReader(body))
 	if err != nil {
 		return nil, err
@@ -189,7 +195,7 @@ func (c *Client) send(ctx context.Context, base *url.URL, tlsConfig *tls.Config,
 	if urlErr, ok := errors.AsType[*url.Error](err); ok {
 		err = urlErr.Err
 	}
-	return nil, &unreachableError{host: base.Host, cause: err}
+	return nil, &unreachableError{host: base.Host, cause: err, connected: connected.Load()}
 }
 
 // secured returns base with https, on the same port.

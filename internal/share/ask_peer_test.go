@@ -118,12 +118,22 @@ func TestAddPeer_AnswerWithoutAKeyChangesNothing(t *testing.T) {
 	alice, _ := newKey(t)
 	addPeer(t, store, "alice.corp.example", PingResponse{NodeID: "alice", HostName: "alice", PublicKey: alice, Profiles: []string{"work"}})
 	before := store.GetPeers()
-	_, err := discoveryTo(t, store, &answeringPeer{PingResponse{NodeID: "alice", HostName: "evil"}}).PingPeer(t.Context(), "10.0.0.66")
+	_, err := discoveryTo(t, store, &answeringPeer{claim: PingResponse{NodeID: "alice", HostName: "evil"}}).PingPeer(t.Context(), "10.0.0.66")
 	if err == nil || !strings.Contains(err.Error(), "without an identity key") {
 		t.Errorf("error = %v", err)
 	}
 	after := store.GetPeers()
 	if len(after) != 1 || after[0].HostName != "alice" || after[0].VPNIP != before[0].VPNIP || !slices.Equal(after[0].Profiles, before[0].Profiles) {
 		t.Errorf("saved %+v, want %+v", after, before)
+	}
+}
+
+func TestAskPeer_WithoutAnAddressIsAnError(t *testing.T) {
+	_, _, err := AskPeer(t.Context(), knownPeers{}, "", time.Second, func(context.Context, string) (bool, error) {
+		t.Error("asked nobody in particular")
+		return true, nil
+	})
+	if err == nil {
+		t.Error("no error")
 	}
 }

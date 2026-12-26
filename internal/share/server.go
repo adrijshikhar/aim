@@ -16,6 +16,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/aim-cli/aim/internal/logger"
 )
 
 var (
@@ -52,10 +54,11 @@ func NewServer(store *ShareStore, profilesDir string, nodeID string, port int) *
 	var pubKey ed25519.PublicKey
 	var privKey ed25519.PrivateKey
 	if store != nil && store.aimDir != "" {
-		if pub, priv, err := EnsureNodeKeypair(store.aimDir); err == nil {
-			pubKey = pub
-			privKey = priv
+		pub, priv, err := EnsureNodeKeypair(store.aimDir)
+		if err != nil {
+			logger.Warn("[share] this node uses a temporary identity, which peers will refuse: %v", err)
 		}
+		pubKey, privKey = pub, priv
 	}
 	if len(privKey) == 0 {
 		pub, priv, _ := ed25519.GenerateKey(rand.Reader)
@@ -477,17 +480,15 @@ func (s *Server) handleRequest(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	matched.AutoApprove = autoApprove
+	s.populateProfileAgents(matched)
 
+	// The agent that was asked for, or else the profile's own: never another one in its place.
 	effectiveAgent := matched.Agent
 	if reqAgent := strings.TrimSpace(req.Agent); reqAgent != "" && reqAgent != "all" {
 		effectiveAgent = reqAgent
 	}
 	if matched.AutoApprove {
 		payload, err := s.packageCredentials(matched.Name, effectiveAgent)
-		if err != nil && effectiveAgent != matched.Agent {
-			effectiveAgent = matched.Agent
-			payload, err = s.packageCredentials(matched.Name, effectiveAgent)
-		}
 		if err != nil {
 			http.Error(w, "failed to read credentials: "+err.Error(), http.StatusInternalServerError)
 			return
@@ -1230,10 +1231,6 @@ func (s *Server) ApproveRequest(reqID string) (*LeaseResponse, error) {
 	leaseID := generateID("ls")
 
 	payload, err := s.packageCredentials(profileName, agent)
-	if err != nil && exists && pr.matched.Agent != "" && agent != pr.matched.Agent {
-		agent = pr.matched.Agent
-		payload, err = s.packageCredentials(profileName, agent)
-	}
 	if err != nil {
 		return nil, fmt.Errorf("failed to read credentials: %w", err)
 	}

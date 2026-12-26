@@ -11,6 +11,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -109,7 +110,7 @@ func TestServerCodexCredentials(t *testing.T) {
 	profilesDir := filepath.Join(aimDir, "profiles")
 	officeCodexDir := filepath.Join(profilesDir, "office", ".codex")
 	_ = os.MkdirAll(officeCodexDir, 0700)
-	_ = os.WriteFile(filepath.Join(officeCodexDir, "auth.json"), []byte(`{"access_token":"codex-tok"}`), 0600)
+	_ = os.WriteFile(filepath.Join(officeCodexDir, "auth.json"), []byte(fakeCodexLogin), 0600)
 	_ = os.WriteFile(filepath.Join(officeCodexDir, "config.toml"), []byte(`model = "o3-mini"`), 0600)
 
 	server := NewServer(store, profilesDir, "bob-node", 4319)
@@ -454,10 +455,10 @@ func TestPackageProfileCredentials_AgentScoping(t *testing.T) {
 	_ = os.WriteFile(filepath.Join(profDir, ".claude", ".credentials.json"), []byte(`{"claudeAiOauth":{"accessToken":"claude-secret"}}`), 0600)
 
 	_ = os.MkdirAll(filepath.Join(profDir, ".codex"), 0700)
-	_ = os.WriteFile(filepath.Join(profDir, ".codex", "auth.json"), []byte("codex-secret"), 0600)
+	_ = os.WriteFile(filepath.Join(profDir, ".codex", "auth.json"), []byte(fakeCodexLogin), 0600)
 
 	_ = os.MkdirAll(filepath.Join(profDir, ".gemini", "antigravity-cli"), 0700)
-	_ = os.WriteFile(filepath.Join(profDir, ".gemini", "antigravity-cli", "antigravity-oauth-token"), []byte("agy-secret"), 0600)
+	_ = os.WriteFile(filepath.Join(profDir, ".gemini", "antigravity-cli", "antigravity-oauth-token"), []byte(`{"access_token":"agy-secret"}`), 0600)
 
 	// 1. When agent == "claude" is requested, ONLY Claude credentials should be packaged
 	payloadClaude, err := PackageProfileCredentials(profilesDir, "multi-agent", "claude")
@@ -737,7 +738,7 @@ func TestServer_HandleRequest_RespectsRequestedAgent(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(profDir, ".claude", ".credentials.json"), []byte(`{"claudeAiOauth":{"accessToken":"claude-secret"}}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(profDir, ".codex", "auth.json"), []byte(`{"codex":true}`), 0o600); err != nil {
+	if err := os.WriteFile(filepath.Join(profDir, ".codex", "auth.json"), []byte(fakeCodexLogin), 0o600); err != nil {
 		t.Fatal(err)
 	}
 
@@ -829,7 +830,6 @@ func TestServer_HandlePing_DoesNotReflectHostHeader(t *testing.T) {
 	req := httptest.NewRequestWithContext(context.Background(), http.MethodGet, "/api/share/ping", nil)
 	req.Host = "198.51.100.77:9999"
 	req.RemoteAddr = "127.0.0.1:54321"
-	req.Host = "localhost:4319"
 	w := httptest.NewRecorder()
 	srv.handlePing(w, req)
 	if w.Code != http.StatusOK {
@@ -1161,5 +1161,44 @@ func TestServer_HandleNotifyRelease_RejectsSpoofedCallerAndUnknownLease(t *testi
 	}
 	if active := store.GetActiveGrantedLeases(); len(active) != 0 {
 		t.Fatalf("expected lease to be revoked, got active=%+v", active)
+	}
+}
+
+// Credentials of an agent that nobody asked for would leave the lender without a word to either side.
+func TestServer_NeverLendsAnotherAgentThanTheOneAskedFor(t *testing.T) {
+	t.Setenv("AIM_MOCK_KEYCHAIN", "1")
+	for _, autoApprove := range []bool{true, false} {
+		for _, tt := range []struct{ asked, want string }{{"codex", ""}, {"claude", "claude"}, {"", "claude"}} {
+			t.Run(fmt.Sprintf("auto=%v agent=%q", autoApprove, tt.asked), func(t *testing.T) {
+				srv, store := newLenderNode(t, autoApprove)
+				body := fmt.Sprintf(`{"requester_id":"borrower","profile_name":"work","agent":%q,"requested_hours":2}`, tt.asked)
+				req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/api/share/request", strings.NewReader(body))
+				req.RemoteAddr, req.Host = "127.0.0.1:50000", "localhost:4319"
+				w := httptest.NewRecorder()
+				srv.handleRequest(w, req)
+				var resp *LeaseResponse
+				if w.Code == http.StatusOK {
+					resp = new(LeaseResponse)
+					if err := json.Unmarshal(w.Body.Bytes(), resp); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if resp != nil && resp.Status == "pending" {
+					var err error
+					if resp, err = srv.ApproveRequest(resp.RequestID); err != nil {
+						resp = nil
+					}
+				}
+				if tt.want == "" {
+					if resp != nil || len(store.GetGrantedLeases()) != 0 {
+						t.Fatalf("lent %+v", resp)
+					}
+					return
+				}
+				if resp == nil || resp.Agent != tt.want || !slices.Equal(DetectAgentsInFiles(resp.Payload.Files), []string{tt.want}) {
+					t.Fatalf("got %d %s, want a lease for %s", w.Code, w.Body, tt.want)
+				}
+			})
+		}
 	}
 }

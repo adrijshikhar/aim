@@ -443,7 +443,7 @@ func TestP2PGuard_MA5_InChatMCPExtension(t *testing.T) {
 	if err := os.MkdirAll(codexDir, 0700); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(codexDir, "auth.json"), []byte(`{"token":"old-secret"}`), 0600); err != nil {
+	if err := os.WriteFile(filepath.Join(codexDir, "auth.json"), []byte(`{"tokens":{"access_token":"old-secret"}}`), 0600); err != nil {
 		t.Fatal(err)
 	}
 
@@ -483,7 +483,7 @@ func TestP2PGuard_MA5_InChatMCPExtension(t *testing.T) {
 				ExpiresAt:    renewedExp,
 				Payload: &share.SharePayload{
 					Files: map[string]string{
-						".codex/auth.json": base64.StdEncoding.EncodeToString([]byte(`{"token":"new-secret-renewed"}`)),
+						".codex/auth.json": base64.StdEncoding.EncodeToString([]byte(`{"tokens":{"access_token":"new-secret-renewed"}}`)),
 					},
 				},
 			})
@@ -566,7 +566,7 @@ func TestP2PGuard_MA6_OutOfBandCLIRenewal(t *testing.T) {
 		borrowerHost = "borrower"
 	}
 
-	mockLender := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	lenderAddr := startTLSLender(t, priv, func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/api/share/request" {
 			newExp := time.Now().Add(2 * time.Hour)
 			newExpStr := newExp.UTC().Format(time.RFC3339)
@@ -584,22 +584,21 @@ func TestP2PGuard_MA6_OutOfBandCLIRenewal(t *testing.T) {
 				Signature:    sig,
 				Payload: &share.SharePayload{
 					Files: map[string]string{
-						".codex/auth.json": base64.StdEncoding.EncodeToString([]byte(`{"token":"secret-cli-renewed"}`)),
+						".codex/auth.json": base64.StdEncoding.EncodeToString([]byte(`{"tokens":{"access_token":"secret-cli-renewed"}}`)),
 					},
 				},
 			})
 			return
 		}
 		http.NotFound(w, r)
-	}))
-	defer mockLender.Close()
+	})
 
 	// Pin lender public key in peers.json
 	store := share.NewStore(tempDir)
 	_ = store.SavePeer(share.PeerInfo{
 		ID:        "lender-node",
-		HostName:  mockLender.Listener.Addr().String(),
-		VPNIP:     mockLender.Listener.Addr().String(),
+		HostName:  lenderAddr,
+		VPNIP:     lenderAddr,
 		PublicKey: pub,
 	})
 	_ = store.Close()
@@ -617,11 +616,11 @@ func TestP2PGuard_MA6_OutOfBandCLIRenewal(t *testing.T) {
 		Signature:    share.SignLease(priv, "ls_initial_cli", "lender-node", borrowerHost, "cli-prof", "all", time.Now().Add(1*time.Hour).UTC().Format(time.RFC3339)),
 		Payload: &share.SharePayload{
 			Files: map[string]string{
-				".codex/auth.json": base64.StdEncoding.EncodeToString([]byte(`{"token":"secret-cli-old"}`)),
+				".codex/auth.json": base64.StdEncoding.EncodeToString([]byte(`{"tokens":{"access_token":"secret-cli-old"}}`)),
 			},
 		},
 	}
-	installedName, err := mgr.InstallLease(mockLender.Listener.Addr().String(), "cli-prof", initialResp)
+	installedName, err := mgr.InstallLease(lenderAddr, "cli-prof", initialResp)
 	if err != nil {
 		t.Fatalf("failed to install initial lease: %v", err)
 	}
@@ -819,13 +818,16 @@ func TestLeaseHeartbeatRecoversViaLenderHostname(t *testing.T) {
 	if err := os.MkdirAll(profDir, 0700); err != nil {
 		t.Fatal(err)
 	}
-	cachedAddress := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cachedAddress := startTLSLender(t, priv, func(w http.ResponseWriter, _ *http.Request) {
 		http.Error(w, "VPN unavailable", http.StatusServiceUnavailable)
-	}))
-	defer cachedAddress.Close()
+	})
 
 	var reachable atomic.Bool
-	lender := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	lender := startTLSLender(t, priv, func(w http.ResponseWriter, r *http.Request) {
 		if !reachable.Load() {
 			http.Error(w, "LAN unavailable", http.StatusServiceUnavailable)
 			return
@@ -835,13 +837,8 @@ func TestLeaseHeartbeatRecoversViaLenderHostname(t *testing.T) {
 			return
 		}
 		_, _ = io.WriteString(w, `{"lease_id":"ls_reconnect","active":true,"revoked":false,"expired":false}`)
-	}))
-	defer lender.Close()
+	})
 
-	pub, priv, err := ed25519.GenerateKey(rand.Reader)
-	if err != nil {
-		t.Fatal(err)
-	}
 	meta := share.LeaseMeta{
 		LeaseID:        "ls_reconnect",
 		SourcePeer:     "lender",
@@ -865,8 +862,8 @@ func TestLeaseHeartbeatRecoversViaLenderHostname(t *testing.T) {
 	t.Cleanup(func() { _ = store.Close() })
 	if err := store.SavePeer(share.PeerInfo{
 		ID:        "lender",
-		HostName:  strings.Replace(lender.Listener.Addr().String(), "127.0.0.1", "localhost", 1),
-		VPNIP:     cachedAddress.Listener.Addr().String(),
+		HostName:  strings.Replace(lender, "127.0.0.1", "localhost", 1),
+		VPNIP:     cachedAddress,
 		PublicKey: pub,
 	}); err != nil {
 		t.Fatal(err)

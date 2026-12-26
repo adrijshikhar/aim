@@ -4,14 +4,18 @@ import (
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
 	"encoding/json"
 	"errors"
+	"math/big"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -71,11 +75,15 @@ func TestHandleShare_WrongPeerKeyReadsAsInterception(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	for name, handle := range map[string]http.HandlerFunc{"poll": srv.handlePollShareRequest, "cancel": srv.handleCancelShareRequest} {
+	// In this order: a cancelled request is not polled any more.
+	for _, call := range []struct {
+		name   string
+		handle http.HandlerFunc
+	}{{"poll", srv.handlePollShareRequest}, {"cancel", srv.handleCancelShareRequest}} {
 		w := httptest.NewRecorder()
-		handle(w, httptest.NewRequestWithContext(context.Background(), http.MethodPost, "/", strings.NewReader(`{"request_id":"`+reqID+`"}`)))
+		call.handle(w, httptest.NewRequestWithContext(context.Background(), http.MethodPost, "/", strings.NewReader(`{"request_id":"`+reqID+`"}`)))
 		if !strings.Contains(w.Body.String(), "possible interception") {
-			t.Errorf("%s: got %d: %s", name, w.Code, w.Body)
+			t.Errorf("%s: got %d: %s", call.name, w.Code, w.Body)
 		}
 	}
 }
@@ -206,5 +214,171 @@ func TestHandleAddSharePeer_ReturnsTheFingerprint(t *testing.T) {
 	}
 	if err := json.Unmarshal(w.Body.Bytes(), &body); err != nil || body.HostName == "" || body.Fingerprint != share.KeyFingerprint(lender.PublicKey()) {
 		t.Errorf("got %d: %s (%v)", w.Code, w.Body, err)
+	}
+}
+
+// serveNode runs an aim node on loopback and returns it, its store and its address.
+func serveNode(t *testing.T, nodeID string) (*share.Server, *share.ShareStore, string) {
+	t.Helper()
+	dir := t.TempDir()
+	store := share.NewStore(dir)
+	t.Cleanup(func() { _ = store.Close() })
+	node := share.NewServer(store, filepath.Join(dir, "profiles"), nodeID, 0)
+	var lc net.ListenConfig
+	ln, err := lc.Listen(t.Context(), "tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	go func() { _ = node.Serve(ln) }()
+	t.Cleanup(func() { _ = node.Close() })
+	return node, store, ln.Addr().String()
+}
+
+func newPeerKey(t *testing.T) ed25519.PublicKey {
+	t.Helper()
+	pub, _, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return pub
+}
+
+// Two peers can go by the same name. The request goes to the one the user selected.
+func TestHandleRequestShareLease_GoesToTheSelectedPeer(t *testing.T) {
+	selected, selectedStore, address := serveNode(t, "bob")
+	if err := selectedStore.SetGlobalMode("request"); err != nil {
+		t.Fatal(err)
+	}
+	if err := selectedStore.EnableProfile("work", "claude", false, time.Hour); err != nil {
+		t.Fatal(err)
+	}
+	srv, store := newTestShareWebServer(t)
+	for _, p := range []share.PeerInfo{
+		{ID: "eve", HostName: "eve.invalid", VPNIP: "eve.invalid", PublicKey: newPeerKey(t), Addresses: []string{"bobs-mac"}},
+		{ID: "bob", HostName: "bobs-mac", VPNIP: address, PublicKey: selected.PublicKey()},
+	} {
+		if err := store.SavePeer(p); err != nil {
+			t.Fatal(err)
+		}
+	}
+	w := httptest.NewRecorder()
+	srv.handleRequestShareLease(w, httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/api/share/request",
+		strings.NewReader(`{"peer":"bobs-mac","address":"`+address+`","profile":"work","agent":"claude","hours":2}`)))
+	if w.Code != http.StatusOK || len(selected.GetPendingRequests()) != 1 {
+		t.Errorf("got %d: %s, with %d requests at the selected peer", w.Code, w.Body, len(selected.GetPendingRequests()))
+	}
+}
+
+// A granted lease ends when its borrower says so. A machine that took over the address knows nothing of the lease.
+func TestRefreshGrantedLeases_AsksOnlyTheBorrower(t *testing.T) {
+	node, _, address := serveNode(t, "node")
+	reachable := func(id string) share.PeerInfo {
+		return share.PeerInfo{ID: id, HostName: id, VPNIP: address, PublicKey: node.PublicKey()}
+	}
+	elsewhere := func(id string) share.PeerInfo {
+		return share.PeerInfo{ID: id, HostName: id, VPNIP: id + ".invalid", PublicKey: newPeerKey(t)}
+	}
+	for _, tt := range []struct {
+		name, borrowerIP string
+		peers            []share.PeerInfo
+		wantEnded        bool
+	}{
+		{"the borrower gave it back", address, []share.PeerInfo{reachable("bob"), elsewhere("eve")}, true},
+		{"another saved peer has the address", address, []share.PeerInfo{elsewhere("bob"), reachable("eve")}, false},
+		{"an unknown machine called itself like a saved peer", "10.255.255.1", []share.PeerInfo{reachable("bob")}, false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			_, store := newTestShareWebServer(t)
+			for _, p := range tt.peers {
+				if err := store.SavePeer(p); err != nil {
+					t.Fatal(err)
+				}
+			}
+			granted := []share.GrantedLease{{LeaseID: "ls-1", BorrowerID: "bob", BorrowerIP: tt.borrowerIP, ExpiresAt: time.Now().Add(time.Hour)}}
+			refreshGrantedLeases(t.Context(), store, granted, time.Now())
+			if granted[0].Revoked != tt.wantEnded {
+				t.Errorf("ended = %v, want %v", granted[0].Revoked, tt.wantEnded)
+			}
+		})
+	}
+}
+
+// Many unreachable peers must not keep the dashboard waiting past the server's write timeout.
+func TestCheckLeases_StopsWithTheContextAndLimitsItself(t *testing.T) {
+	var running, most, done atomic.Int32
+	checkLeases(t.Context(), 40, func(int) {
+		now := running.Add(1)
+		for {
+			old := most.Load()
+			if now <= old || most.CompareAndSwap(old, now) {
+				break
+			}
+		}
+		time.Sleep(time.Millisecond)
+		running.Add(-1)
+		done.Add(1)
+	})
+	if done.Load() != 40 || most.Load() > maxLeaseChecks {
+		t.Errorf("%d checks done, %d at once, want 40 and at most %d", done.Load(), most.Load(), maxLeaseChecks)
+	}
+
+	ctx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
+	defer cancel()
+	done.Store(0)
+	start := time.Now()
+	checkLeases(ctx, 1000, func(int) { <-ctx.Done(); done.Add(1) })
+	if took := time.Since(start); took > 5*time.Second || done.Load() > maxLeaseChecks {
+		t.Errorf("%d checks took %v after the deadline", done.Load(), took)
+	}
+}
+
+// The lease can be renewed while the dashboard asks about the old one, whose end must not take the new login.
+func TestCollectActiveLeases_ARenewedLeaseStays(t *testing.T) {
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tmpl := &x509.Certificate{SerialNumber: big.NewInt(1), NotAfter: time.Now().Add(time.Hour)}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, pub, priv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, store := newTestShareWebServer(t)
+	dir := filepath.Join(config.BaseDir(), "profiles", "alice:work")
+	write := func(leaseID string) {
+		data, err := json.Marshal(share.LeaseMeta{LeaseID: leaseID, SourcePeer: "alice", ExpiresAt: time.Now().Add(time.Hour)})
+		if err == nil {
+			err = os.WriteFile(filepath.Join(dir, ".aim-lease.json"), data, 0o600)
+		}
+		if err != nil {
+			t.Error(err)
+		}
+	}
+	login := filepath.Join(dir, ".codex", "auth.json")
+	if err := os.MkdirAll(filepath.Dir(login), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(login, []byte(`{}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	write("ls-old")
+
+	lender := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		write("ls-new")
+		_, _ = w.Write([]byte(`{"revoked":true}`))
+	}))
+	lender.TLS = &tls.Config{MinVersion: tls.VersionTLS13, Certificates: []tls.Certificate{{Certificate: [][]byte{der}, PrivateKey: priv}}}
+	lender.StartTLS()
+	t.Cleanup(lender.Close)
+	if err := store.SavePeer(share.PeerInfo{ID: "alice", HostName: "alice", VPNIP: lender.Listener.Addr().String(), PublicKey: pub}); err != nil {
+		t.Fatal(err)
+	}
+
+	leases := collectActiveLeases(t.Context(), store, true, time.Now())
+	if len(leases) != 1 || leases[0].meta.LeaseID != "ls-new" || leases[0].IsRevoked {
+		t.Errorf("leases = %+v, want the renewed one", leases)
+	}
+	if _, err := os.Stat(login); err != nil {
+		t.Errorf("the login of the renewed lease is gone: %v", err)
 	}
 }

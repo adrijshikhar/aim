@@ -1,6 +1,7 @@
 package main
 
 import (
+	"cmp"
 	"context"
 	"crypto/ed25519"
 	"errors"
@@ -301,7 +302,7 @@ func newShareRequestCmd(pm *profile.ProfileManager) *cobra.Command {
 		},
 	}
 	cmd.Flags().IntVar(&hours, "hours", 4, "Requested lease duration in hours")
-	cmd.Flags().StringVarP(&agent, "agent", "a", "claude", "Agent type")
+	cmd.Flags().StringVarP(&agent, "agent", "a", "", "Agent type (default: the agent the profile is shared for)")
 	return cmd
 }
 
@@ -361,8 +362,15 @@ func newShareRenewCmd(pm *profile.ProfileManager) *cobra.Command {
 				_ = store.Close()
 			}()
 			client := share.NewClient(4319, store)
-			resp, targetHost, err := share.AskPeer(cmd.Context(), store, peer, 5*time.Second, func(ctx context.Context, address string) (*share.LeaseResponse, error) {
-				return client.RequestLease(ctx, address, profileName, "all", hours)
+			// A peer that the lease does not name any more, because it was added again, is still known by its ID.
+			// The renewal asks for the agent that was lent, so that no other login comes in its place.
+			lender, agent := peer, "all"
+			if meta != nil {
+				lender, _ = meta.Lender(store)
+				agent = cmp.Or(meta.Agent, agent)
+			}
+			resp, targetHost, err := share.AskPeer(cmd.Context(), store, lender, 5*time.Second, func(ctx context.Context, address string) (*share.LeaseResponse, error) {
+				return client.RequestLease(ctx, address, profileName, agent, hours)
 			})
 			if err != nil {
 				return fmt.Errorf("renewal request failed: %w", err)
@@ -439,6 +447,7 @@ func newShareReleaseCmd(pm *profile.ProfileManager) *cobra.Command {
 			fmt.Fprintf(cmd.OutOrStdout(), "%s Leased profile %s released\n",
 				lipgloss.NewStyle().Foreground(tui.StatusGreen).Render("✔"),
 				args[0])
+			mgr.WaitForNotices()
 			return nil
 		},
 	}
@@ -470,7 +479,7 @@ func printPeerFingerprint(out io.Writer, name string, key ed25519.PublicKey) {
 	}
 	printKeyFingerprint(out, "Peer key fingerprint:", key)
 	_, _ = fmt.Fprintf(out, "  Compare it with what 'aim share status' shows on your teammate's machine.\n"+
-		"  If they differ, run 'aim share peer rm %s'.\n", name)
+		"  If they differ, run 'aim share peer rm %s'.\n", share.ShellWord(name))
 }
 
 func newSharePeerCmd(pm *profile.ProfileManager) *cobra.Command {

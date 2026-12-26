@@ -449,3 +449,57 @@ func TestKeyFingerprint(t *testing.T) {
 		t.Errorf("fingerprint of no key = %q, want none", got)
 	}
 }
+
+// A peer that calls itself localhost, or was saved with a loopback address, is still the holder of its key.
+func TestClient_SavedLoopbackPeerNeedsItsKey(t *testing.T) {
+	key, _ := newKey(t)
+	addr, hits := startOldPeer(t)
+	for _, target := range []string{addr, "http://" + addr} {
+		for _, call := range peerCalls() {
+			err := call.do(t.Context(), NewClient(4319, fixedPeers{{ID: "alice", HostName: "alice", VPNIP: addr, PublicKey: key}}), target)
+			if !errors.Is(err, ErrPeerPlainOnly) || hits.Load() != 0 {
+				t.Fatalf("%s to %s: error = %v, %d plain requests", call.name, target, err, hits.Load())
+			}
+		}
+	}
+}
+
+// The lender may have granted the lease before the connection broke. Asking at the next address would get a second one.
+func TestClient_LostAnswerIsNotAskedForAgain(t *testing.T) {
+	pub, priv := newKey(t)
+	addr, hits := startTLSPeer(t, certificateFor(t, pub, priv), func(http.ResponseWriter, *http.Request) {
+		panic(http.ErrAbortHandler)
+	})
+	peers := pinned(pub)
+	c, _ := clientTo(peers, addr)
+	_, _, err := AskPeer(t.Context(), peers, "alice-node", time.Second, func(ctx context.Context, address string) (*LeaseResponse, error) {
+		return c.RequestLease(ctx, address, "work", "claude", 2)
+	})
+	if err == nil || !strings.Contains(err.Error(), "may have been received") || hits.Load() != 1 {
+		t.Errorf("error = %v after %d requests, want one request and a hint", err, hits.Load())
+	}
+
+	hits.Store(0)
+	_, _, err = AskPeer(t.Context(), peers, "alice-node", time.Second, func(ctx context.Context, address string) (*LeaseStatusResponse, error) {
+		return c.CheckLeaseStatus(ctx, address, "ls_1")
+	})
+	if err == nil || hits.Load() < 2 {
+		t.Errorf("error = %v after %d checks: a status check has no effect and may be repeated", err, hits.Load())
+	}
+}
+
+func TestClient_ReleaseLease(t *testing.T) {
+	pub, priv := newKey(t)
+	for status, want := range map[int]error{http.StatusOK: nil, http.StatusServiceUnavailable: errUnavailable} {
+		addr, _ := startTLSPeer(t, certificateFor(t, pub, priv), func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(status) })
+		c, _ := clientTo(pinned(pub), addr)
+		if err := c.ReleaseLease(t.Context(), remoteIP, "ls_1"); !errors.Is(err, want) {
+			t.Errorf("%d: error = %v, want %v", status, err, want)
+		}
+	}
+	addr, _ := startTLSPeer(t, certificateFor(t, pub, priv), func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusForbidden) })
+	c, _ := clientTo(pinned(pub), addr)
+	if err := c.ReleaseLease(t.Context(), remoteIP, "ls_1"); err == nil || errors.Is(err, errUnavailable) {
+		t.Errorf("a refusal: error = %v", err)
+	}
+}

@@ -1,60 +1,81 @@
 package share
 
 import (
+	"bytes"
 	"crypto/ed25519"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 
+	"github.com/aim-cli/aim/internal/logger"
 	"github.com/aim-cli/aim/internal/merge"
 )
 
-// EnsureNodeKeypair loads or generates the Ed25519 node keypair in aimDir.
+// EnsureNodeKeypair returns the identity key of the node whose data is in aimDir, and creates one if there is none
+// yet. A key that is there but cannot be read is an error: peers would refuse this node with a new one.
 // node.key is written with 0600 permissions, node.pub with 0644 permissions.
-// Atomic disk writes are enforced to prevent partial file corruption.
 func EnsureNodeKeypair(aimDir string) (ed25519.PublicKey, ed25519.PrivateKey, error) {
 	if aimDir == "" {
 		return nil, nil, fmt.Errorf("aimDir cannot be empty")
 	}
-
 	keyPath := filepath.Join(aimDir, "node.key")
-	pubPath := filepath.Join(aimDir, "node.pub")
-
-	if keyData, err := os.ReadFile(keyPath); err == nil && len(keyData) == ed25519.PrivateKeySize {
-		pubData, _ := os.ReadFile(pubPath)
-		if len(pubData) == ed25519.PublicKeySize {
-			return ed25519.PublicKey(pubData), ed25519.PrivateKey(keyData), nil
-		}
-		// If pub file is missing or corrupt, derive public key from private key
-		pub, ok := ed25519.PrivateKey(keyData).Public().(ed25519.PublicKey)
-		if !ok {
-			return nil, nil, fmt.Errorf("unexpected ed25519 public key type")
-		}
-		_ = os.WriteFile(pubPath, pub, 0o600)
-		return pub, ed25519.PrivateKey(keyData), nil
+	priv, err := readNodeKey(keyPath)
+	if errors.Is(err, os.ErrNotExist) {
+		priv, err = createNodeKey(keyPath)
 	}
-
-	pub, priv, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
-		return nil, nil, fmt.Errorf("failed to generate node keypair: %w", err)
+		return nil, nil, err
+	}
+	pub, ok := priv.Public().(ed25519.PublicKey)
+	if !ok {
+		return nil, nil, errors.New("unexpected ed25519 public key type")
 	}
 
-	if err := os.MkdirAll(aimDir, 0700); err != nil {
-		return nil, nil, fmt.Errorf("failed to create aim directory: %w", err)
+	// node.pub is only a copy for people and tools: the private key says what the public key is.
+	pubPath := filepath.Join(aimDir, "node.pub")
+	if saved, err := os.ReadFile(pubPath); err != nil || !bytes.Equal(saved, pub) { //nolint:gosec // G304: fixed name in the aim directory
+		if err := merge.AtomicWrite(pubPath, pub, 0o644); err != nil {
+			logger.Debug("[share] could not write %s: %v", pubPath, err)
+		}
 	}
-
-	if err := merge.AtomicWrite(keyPath, priv, 0o600); err != nil {
-		return nil, nil, fmt.Errorf("write private key: %w", err)
-	}
-	if err := merge.AtomicWrite(pubPath, pub, 0o644); err != nil {
-		return nil, nil, fmt.Errorf("write public key: %w", err)
-	}
-
 	return pub, priv, nil
+}
+
+func readNodeKey(path string) (ed25519.PrivateKey, error) {
+	data, err := os.ReadFile(path) //nolint:gosec // G304: fixed name in the aim directory
+	if err != nil {
+		return nil, fmt.Errorf("read identity key: %w", err)
+	}
+	if len(data) != ed25519.PrivateKeySize {
+		return nil, fmt.Errorf("identity key %s is damaged; restore it from a backup, or delete it to get a new identity, "+
+			"which every teammate then has to add again", path)
+	}
+	return ed25519.PrivateKey(data), nil
+}
+
+// createNodeKey makes a new key, unless another process made one first.
+func createNodeKey(path string) (ed25519.PrivateKey, error) {
+	lock, err := merge.LockExclusive(path+".lock", storeLockTimeout)
+	if err != nil {
+		return nil, fmt.Errorf("lock identity key: %w", err)
+	}
+	defer func() { _ = lock.Unlock() }()
+	if priv, err := readNodeKey(path); !errors.Is(err, os.ErrNotExist) {
+		return priv, err
+	}
+	_, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		return nil, fmt.Errorf("failed to generate node keypair: %w", err)
+	}
+	if err := merge.AtomicWrite(path, priv, 0o600); err != nil {
+		return nil, fmt.Errorf("write private key: %w", err)
+	}
+	return priv, nil
 }
 
 // KeyFingerprint returns the SHA-256 of a node's public key in the form ssh-keygen
