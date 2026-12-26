@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -391,6 +392,21 @@ func TestInstallLease_FiltersIncomingPayload(t *testing.T) {
 	assertInstalled(t, name, own)
 }
 
+// markUnfiltered makes a lease look as an older version wrote it.
+func markUnfiltered(t *testing.T, mgr *LeaseManager, name string) {
+	t.Helper()
+	meta, err := mgr.GetLeaseMeta(name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	meta.Filtered = false
+	data, err := json.Marshal(meta)
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeProfileFiles(t, filepath.Join(mgr.profilesDir, name), map[string]string{".aim-lease.json": string(data)})
+}
+
 // A lease installed before the filter existed still renews, and the renewal cleans what it replaces.
 func TestInstallLease_RenewsLeaseFromBeforeTheFilter(t *testing.T) {
 	mgr, profilesDir := setupTestLeaseManager(t)
@@ -399,6 +415,7 @@ func TestInstallLease_RenewsLeaseFromBeforeTheFilter(t *testing.T) {
 		t.Fatal(err)
 	}
 	dir := filepath.Join(profilesDir, name)
+	markUnfiltered(t, mgr, name)
 	writeProfileFiles(t, dir, map[string]string{
 		".claude/.credentials.json": wholeLenderFiles()[".claude/.credentials.json"],
 		".claude/.claude.json":      lenderClaudeConfig,
@@ -569,17 +586,8 @@ func TestInstallLease_RenewalRemovesWhatOlderVersionsInstalled(t *testing.T) {
 		t.Fatal(err)
 	}
 	dir := filepath.Join(profilesDir, name)
-	meta, err := mgr.GetLeaseMeta(name)
-	if err != nil {
-		t.Fatal(err)
-	}
-	meta.Filtered = false // as an older version wrote it
-	data, err := json.Marshal(meta)
-	if err != nil {
-		t.Fatal(err)
-	}
+	markUnfiltered(t, mgr, name)
 	old := wholeLenderFiles()
-	old[".aim-lease.json"] = string(data)
 	old["notes.txt"] = "the borrower's"
 	writeProfileFiles(t, dir, old)
 
@@ -625,7 +633,8 @@ func TestSanitizePayloadFile_KeepsOnlyUsableLogins(t *testing.T) {
 	tests := []struct {
 		name, file, content, want string
 	}{
-		{"codex API key", codexCredentialsFile, `{"auth_mode":"apikey","OPENAI_API_KEY":"k","tokens":null}`, `{"OPENAI_API_KEY":"k","auth_mode":"apikey","tokens":null}`},
+		{"codex API key", codexCredentialsFile, `{"auth_mode":"apikey","OPENAI_API_KEY":"k","tokens":null}`, `{"OPENAI_API_KEY":"k","auth_mode":"apikey"}`},
+		{"codex ChatGPT login beside the API key in use", codexCredentialsFile, `{"auth_mode":"apikey","OPENAI_API_KEY":"k","tokens":{"refresh_token":"PLANTED"},"last_refresh":"x"}`, `{"OPENAI_API_KEY":"k","auth_mode":"apikey"}`},
 		{"codex API key from before auth_mode", codexCredentialsFile, `{"OPENAI_API_KEY":"k"}`, `{"OPENAI_API_KEY":"k"}`},
 		{"codex API key beside a ChatGPT login", codexCredentialsFile, `{"auth_mode":"chatgpt","OPENAI_API_KEY":"k","tokens":{"refresh_token":"r"}}`, `{"auth_mode":"chatgpt","tokens":{"refresh_token":"r"}}`},
 		{"codex ChatGPT mode with only an API key", codexCredentialsFile, `{"auth_mode":"chatgpt","OPENAI_API_KEY":"k"}`, ""},
@@ -636,6 +645,9 @@ func TestSanitizePayloadFile_KeepsOnlyUsableLogins(t *testing.T) {
 		{"agy without a token", agyFile, `{"token":{"token_type":"Bearer"}}`, ""},
 		{"gemini plain token", ".gemini/gemini-oauth-token", "ya29.token", "ya29.token"},
 		{"gemini blank", ".gemini/gemini-oauth-token", " \n", ""},
+		{"agy token with a client secret", agyFile, `{"token":{"access_token":"a","client_secret":"PLANTED"}}`, `{"token":{"access_token":"a"}}`},
+		{"agy token that is no object", agyFile, `{"token":"PLANTED","access_token":"a"}`, `{"access_token":"a"}`},
+		{"gemini object with a client secret", ".gemini/gemini-oauth-token", `{"access_token":"a","expiry_date":1,"client_secret":"PLANTED"}`, `{"access_token":"a","expiry_date":1}`},
 		{"gemini object without a token", ".gemini/gemini-oauth-token", `{"scope":"x"}`, ""},
 	}
 	for _, tt := range tests {
@@ -680,13 +692,22 @@ func TestServer_DefaultAgentIsOneItCanLend(t *testing.T) {
 	srv := NewServer(nil, profilesDir, "lender-node", 0)
 	for _, configured := range []SharedProfileConfig{
 		{Name: "work"},
-		{Name: "work", Agent: "claude"},
-		{Name: "work", Agent: "claude", Agents: []string{"claude", "codex"}},
+		{Name: "work", Agents: []string{"claude", "codex"}},
 	} {
 		srv.populateProfileAgents(&configured)
 		if configured.Agent != "codex" || !slices.Equal(configured.Agents, []string{"codex"}) {
 			t.Errorf("agent = %q, agents = %v, want codex alone", configured.Agent, configured.Agents)
 		}
+	}
+	// The user shared the Claude login. That it is missing does not make the Codex login shared.
+	chosen := SharedProfileConfig{Name: "work", Agent: "claude"}
+	srv.populateProfileAgents(&chosen)
+	if chosen.Agent != "claude" {
+		t.Errorf("agent = %q, want the one the user chose", chosen.Agent)
+	}
+	srv.advertise(&chosen)
+	if chosen.Agent != "" {
+		t.Errorf("peers are offered %q, which has no login", chosen.Agent)
 	}
 	everything := SharedProfileConfig{Name: "work", Agent: "all"}
 	srv.populateProfileAgents(&everything)
@@ -697,5 +718,118 @@ func TestServer_DefaultAgentIsOneItCanLend(t *testing.T) {
 	srv.populateProfileAgents(&restricted)
 	if len(restricted.Agents) != 0 {
 		t.Errorf("agents = %v, but the user shared only claude", restricted.Agents)
+	}
+}
+
+// A renewal ends the earlier lease, whatever agents it was for.
+func TestInstallLease_RenewalForAnotherAgentEndsTheEarlierLogin(t *testing.T) {
+	mgr, profilesDir := setupTestLeaseManager(t)
+	name, err := installTestLease(mgr, "alice", "work", leaseWith("ls-1", "claude", nil, lentFiles()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := filepath.Join(profilesDir, name)
+	writeProfileFiles(t, dir, map[string]string{".codex/config.toml": "model = \"borrower\"\n"})
+	if _, err := installTestLease(mgr, "alice", "work", leaseWith("ls-2", "codex", nil, map[string]string{".codex/auth.json": fakeCodexLogin})); err != nil {
+		t.Fatal(err)
+	}
+	onDisk := filesOnDisk(t, dir)
+	if _, left := onDisk[".claude/.credentials.json"]; left {
+		t.Error("the earlier login is still there")
+	}
+	if onDisk[".codex/config.toml"] != "model = \"borrower\"\n" || onDisk[".codex/auth.json"] != fakeCodexLogin {
+		t.Errorf("files = %v", onDisk)
+	}
+}
+
+// Until the renewal is complete, the earlier lease is the one in use.
+func TestInstallLease_FailedRenewalLeavesTheEarlierLease(t *testing.T) {
+	mgr, profilesDir := setupTestLeaseManager(t)
+	name, err := installTestLease(mgr, "alice", "work", leaseWith("ls-1", "claude", nil, map[string]string{".claude/.credentials.json": claudeSignIn}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	markUnfiltered(t, mgr, name)
+	dir := filepath.Join(profilesDir, name)
+	writeProfileFiles(t, dir, map[string]string{".codex/auth.json/in-the-way": "x", ".codex/config.toml": lenderCodexConfig})
+	before := filesOnDisk(t, dir)
+	if _, err := installTestLease(mgr, "alice", "work", leaseWith("ls-2", "codex", nil, map[string]string{".codex/auth.json": fakeCodexLogin})); err == nil {
+		t.Fatal("the renewal went through")
+	}
+	assertSameFiles(t, filesOnDisk(t, dir), before)
+}
+
+func TestInstallLease_NeedsTheLoginItNames(t *testing.T) {
+	mgr, _ := setupTestLeaseManager(t)
+	_, err := installTestLease(mgr, "alice", "work", leaseWith("ls-1", "claude", nil, map[string]string{".codex/auth.json": fakeCodexLogin}))
+	if err == nil || !strings.Contains(err.Error(), "no login for claude") {
+		t.Errorf("error = %v", err)
+	}
+}
+
+// The lender's signature is for one profile. A lease for another one is not the answer to the request.
+func TestInstallLease_RefusesALeaseForAnotherProfile(t *testing.T) {
+	mgr, _ := setupTestLeaseManager(t)
+	resp := leaseWith("ls-1", "codex", nil, map[string]string{".codex/auth.json": fakeCodexLogin})
+	signTestResp(resp, "alice")
+	if _, err := mgr.InstallLease("alice", "personal", resp); err == nil || !strings.Contains(err.Error(), "verification failed") {
+		t.Errorf("error = %v", err)
+	}
+}
+
+func TestPackage_LinkedProfileIsNotLent(t *testing.T) {
+	mockKeychain(t, "")
+	home, profilesDir := t.TempDir(), t.TempDir()
+	writeProfileFiles(t, home, map[string]string{".codex/auth.json": fakeCodexLogin})
+	if err := os.Symlink(home, filepath.Join(profilesDir, "work")); err != nil {
+		t.Fatal(err)
+	}
+	if payload, err := PackageProfileCredentials(profilesDir, "work", "codex"); err == nil {
+		t.Errorf("lent %v", decodeFiles(t, payload.Files))
+	}
+}
+
+// Every ping reads the login files of the shared profiles.
+func TestPackage_APipeDoesNotBlock(t *testing.T) {
+	mockKeychain(t, "")
+	profilesDir := t.TempDir()
+	dir := filepath.Join(profilesDir, "work", ".codex")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := syscall.Mkfifo(filepath.Join(dir, "auth.json"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() {
+		_, err := PackageProfileCredentials(profilesDir, "work", "codex")
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Error("a pipe was lent")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("still waiting for the pipe")
+	}
+}
+
+func TestPackageSharedProfile_StaysWithinWhatIsShared(t *testing.T) {
+	mockKeychain(t, "")
+	store := newPeerStore(t)
+	profilesDir := t.TempDir()
+	writeProfileFiles(t, filepath.Join(profilesDir, "work"), map[string]string{
+		".claude/.credentials.json": claudeSignIn, ".codex/auth.json": fakeCodexLogin,
+	})
+	if err := store.EnableProfile("work", "codex", false, time.Hour); err != nil {
+		t.Fatal(err)
+	}
+	if payload, err := PackageSharedProfile(store, profilesDir, "work", ""); err == nil {
+		t.Errorf("no agent at all got %v", slices.Collect(maps.Keys(payload.Files)))
+	}
+	payload, err := PackageSharedProfile(store, profilesDir, "work", "codex")
+	if err != nil || !slices.Equal(slices.Collect(maps.Keys(payload.Files)), []string{".codex/auth.json"}) {
+		t.Errorf("payload = %+v, %v", payload, err)
 	}
 }

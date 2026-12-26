@@ -2,6 +2,7 @@ package mcp
 
 import (
 	"bytes"
+	"context"
 	"crypto/ed25519"
 	"crypto/rand"
 	"encoding/json"
@@ -9,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -121,13 +123,24 @@ func TestShareMCPServer_PollStopsOnWrongKey(t *testing.T) {
 	s.SetClient(client)
 
 	// Another machine takes over the address while the borrower waits for approval.
-	timer := time.AfterFunc(time.Second, func() {
-		pub, priv, err := ed25519.GenerateKey(rand.Reader)
-		if err == nil {
-			lender.SetKeypair(pub, priv)
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	var wg sync.WaitGroup
+	defer wg.Wait()
+	defer cancel()
+	wg.Go(func() {
+		for len(lender.GetPendingRequests()) == 0 {
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(5 * time.Millisecond):
+			}
 		}
+		lender.SetKeypair(pub, priv)
 	})
-	defer timer.Stop()
 	began := time.Now()
 	out := callRenew(t, s)
 	if !strings.Contains(out, "possible interception") || time.Since(began) > 30*time.Second {

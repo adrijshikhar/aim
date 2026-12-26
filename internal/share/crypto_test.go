@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -224,6 +225,9 @@ func TestEnsureNodeKeypair_LostPublicKeyIsRestored(t *testing.T) {
 	if got, _, err := EnsureNodeKeypair(dir); err != nil || !got.Equal(want) {
 		t.Errorf("got key %s, %v, want the old one", KeyFingerprint(got), err)
 	}
+	if saved, err := os.ReadFile(filepath.Join(dir, "node.pub")); err != nil || !want.Equal(ed25519.PublicKey(saved)) {
+		t.Errorf("node.pub holds %x, %v", saved, err)
+	}
 }
 
 func TestEnsureNodeKeypair_ConcurrentFirstUseAgrees(t *testing.T) {
@@ -244,5 +248,22 @@ func TestEnsureNodeKeypair_ConcurrentFirstUseAgrees(t *testing.T) {
 		if !key.Equal(keys[0]) {
 			t.Fatalf("one machine has the keys %s and %s", KeyFingerprint(key), KeyFingerprint(keys[0]))
 		}
+	}
+}
+
+// Such a node would present a key that it cannot sign with, and no peer could reach it.
+func TestEnsureNodeKeypair_HalvesThatDoNotMatchAreRefused(t *testing.T) {
+	dir := t.TempDir()
+	_, priv, err := EnsureNodeKeypair(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	damaged := slices.Clone(priv)
+	damaged[ed25519.SeedSize] ^= 1
+	if err := os.WriteFile(filepath.Join(dir, "node.key"), damaged, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := EnsureNodeKeypair(dir); err == nil || !strings.Contains(err.Error(), "is damaged") {
+		t.Errorf("error = %v", err)
 	}
 }

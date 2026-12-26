@@ -169,7 +169,11 @@ func TestShareStatus_PrintsOwnFingerprint(t *testing.T) {
 func TestRun_LeaseCheckWarnsAboutAWrongKeyAndStarts(t *testing.T) {
 	tempDir, pm, store := setupIsolatedNode(t, "borrower")
 	t.Setenv("AIM_HOME", tempDir)
-	t.Setenv("PATH", t.TempDir())
+	bin := t.TempDir()
+	if err := os.WriteFile(filepath.Join(bin, "codex"), []byte("#!/bin/sh\nexit 0\n"), 0o700); err != nil { //nolint:gosec // G306: a test program
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin)
 	_, ln := startLender(t)
 	pinPeer(t, store, "10.8.0.5", wrongKey(t))
 
@@ -203,9 +207,13 @@ func TestRun_LeaseCheckWarnsAboutAWrongKeyAndStarts(t *testing.T) {
 		leaseMu.Unlock()
 	})
 
+	var code int
 	_, stderr := captureOutput(t, func() {
-		executeRunWithOptions(t.Context(), defaultRegistry(), pm, RunOptions{AgentName: "codex", ProfileName: name})
+		code = executeRunWithOptions(t.Context(), defaultRegistry(), pm, RunOptions{AgentName: "codex", ProfileName: name})
 	})
+	if code != 0 {
+		t.Errorf("exit %d, stderr: %s", code, stderr)
+	}
 	if !strings.Contains(stderr, "Lease check with 10.8.0.5 failed") || !strings.Contains(stderr, "possible interception") {
 		t.Errorf("stderr lacks the warning: %s", stderr)
 	}
@@ -268,8 +276,6 @@ func TestRun_WrongLenderKeyIsReportedAsInterception(t *testing.T) {
 	// captureOutput swaps os.Stderr, so the impostor must not log there from another goroutine.
 	impostor := httptest.NewUnstartedServer(http.NotFoundHandler())
 	impostor.Config.ErrorLog = log.New(io.Discard, "", 0)
-	ln := &countingListener{Listener: impostor.Listener}
-	impostor.Listener = ln
 	impostor.StartTLS()
 	t.Cleanup(impostor.Close)
 
@@ -277,7 +283,7 @@ func TestRun_WrongLenderKeyIsReportedAsInterception(t *testing.T) {
 	oldClient := newShareClient
 	newShareClient = func(port int, peers share.PeerSource) *share.Client {
 		c := share.NewClient(port, peers)
-		c.SetBaseURLOverride("https://" + ln.Addr().String())
+		c.SetBaseURLOverride("https://" + impostor.Listener.Addr().String())
 		return c
 	}
 	leaseMu.Unlock()
@@ -293,9 +299,6 @@ func TestRun_WrongLenderKeyIsReportedAsInterception(t *testing.T) {
 	})
 	if code == 0 || !strings.Contains(stderr, "possible interception") {
 		t.Fatalf("exit %d, stderr: %s", code, stderr)
-	}
-	if got := ln.accepted.Load(); got != 1 {
-		t.Errorf("connected %d times: the retry under alice.local would hide the warning", got)
 	}
 }
 

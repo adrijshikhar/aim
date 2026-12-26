@@ -3,6 +3,8 @@ package share
 import (
 	"context"
 	"crypto/ed25519"
+	"crypto/tls"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net"
@@ -19,7 +21,7 @@ import (
 )
 
 // answeringPeer is a machine that answers every ping with whatever it currently claims to be. With a key it also
-// speaks TLS, as the holder of that key.
+// speaks TLS on the same port, as the holder of that key.
 type answeringPeer struct {
 	claim PingResponse
 	key   ed25519.PrivateKey
@@ -35,15 +37,15 @@ func discoveryTo(t *testing.T, store *ShareStore, peer *answeringPeer) *Discover
 		}
 		_, _ = w.Write(data)
 	})
-	var addr string
+	ts := httptest.NewUnstartedServer(answer)
 	if peer.key != nil {
 		pub, _ := peer.key.Public().(ed25519.PublicKey)
-		addr, _ = startTLSPeer(t, certificateFor(t, pub, peer.key), answer)
-	} else {
-		ts := httptest.NewServer(answer)
-		t.Cleanup(ts.Close)
-		addr = ts.Listener.Addr().String()
+		cfg := &tls.Config{MinVersion: tls.VersionTLS13, Certificates: []tls.Certificate{certificateFor(t, pub, peer.key)}}
+		ts.Listener = newDualListener(ts.Listener, cfg, 5*time.Second)
 	}
+	ts.Start()
+	t.Cleanup(ts.Close)
+	addr := ts.Listener.Addr().String()
 	d := NewDiscovery(store, 4319)
 	d.transport.DialContext = func(ctx context.Context, network, _ string) (net.Conn, error) {
 		var dialer net.Dialer
@@ -84,13 +86,20 @@ func assertPinned(t *testing.T, store *ShareStore, name string, want ed25519.Pub
 
 func TestAddPeer_TrustsTheNameTheUserTyped(t *testing.T) {
 	store := newPeerStore(t)
-	key, _ := newKey(t)
+	key, priv := newKey(t)
 	claim := PingResponse{NodeID: "Alices-MacBook", HostName: "Alices-MacBook", VPNIP: "10.0.0.5", PublicKey: key}
 	addPeer(t, store, "alice.corp.example", claim)
 	assertPinned(t, store, "alice.corp.example", key)
 	assertPinned(t, store, "Alice.Corp.Example.", key)
 
-	addPeer(t, store, "alice-vpn", claim)
+	// The key is saved by now, so another name for it needs a machine that holds it.
+	if _, err := discoveryTo(t, store, &answeringPeer{claim: claim}).PingPeer(t.Context(), "alice-vpn"); err == nil {
+		t.Error("a machine that only names the key got a name for it")
+	}
+	assertPinned(t, store, "alice-vpn", nil)
+	if _, err := discoveryTo(t, store, &answeringPeer{claim: claim, key: priv}).PingPeer(t.Context(), "alice-vpn"); err != nil {
+		t.Fatal(err)
+	}
 	for _, name := range []string{"alice.corp.example", "alice-vpn", "alice-vpn.local", "alices-macbook"} {
 		assertPinned(t, store, name, key)
 	}
@@ -362,5 +371,74 @@ func TestDeletePeer_TheTypedNameDecidesAlone(t *testing.T) {
 	}
 	if peers := store.GetPeers(); len(peers) != 1 || peers[0].ID != "eve" {
 		t.Errorf("left %+v, want the peer that only calls itself so", peers)
+	}
+}
+
+// Neither entry has proved who it is. Joined, the names typed for one would later trust the key of the other.
+func TestAddPeer_KeylessPeersAreNotJoinedByWhatTheyClaim(t *testing.T) {
+	store := newPeerStore(t)
+	claim := PingResponse{NodeID: "alice", HostName: "alice"}
+	addPeer(t, store, "alice.corp.example", claim)
+	addPeer(t, store, "10.0.0.66", claim)
+	peers := store.GetPeers()
+	if len(peers) != 2 || slices.Contains(peers[0].Addresses, "10.0.0.66") {
+		t.Fatalf("peers = %+v, want two", peers)
+	}
+	addPeer(t, store, "alice.corp.example", claim)
+	if got := store.GetPeers(); len(got) != 2 {
+		t.Errorf("adding a peer again left %+v", got)
+	}
+}
+
+func TestAddPeer_KeepsThePortTheUserTyped(t *testing.T) {
+	store := newPeerStore(t)
+	key, _ := newKey(t)
+	addPeer(t, store, "alice.example:4400", PingResponse{NodeID: "alice", HostName: "alice", PublicKey: key})
+	assertPinned(t, store, "alice.example:4400", key)
+	if got := peerAddresses(store, "alice"); len(got) == 0 || got[0] != "alice.example:4400" {
+		t.Errorf("a request goes to %q first, want the port that answered", got)
+	}
+	addPeer(t, store, "bob.example:4319", PingResponse{NodeID: "bob", HostName: "bob"})
+	if peers := store.GetPeers(); len(peers) != 2 || !slices.Equal(peers[1].Addresses, []string{"bob.example"}) {
+		t.Errorf("peers = %+v, want no usual port in an address", peers)
+	}
+}
+
+func TestDeletePeer_FindsThePeerHoweverItIsSpelled(t *testing.T) {
+	key, _ := newKey(t)
+	for _, name := range []string{"Alice.Corp.Example.", "alice.corp.example:4319", "http://alice.corp.example", "ALICE-MAC", "alice-mac.local"} {
+		store := newPeerStore(t)
+		addPeer(t, store, "alice.corp.example", PingResponse{NodeID: "node-1", HostName: "alice-mac", PublicKey: key})
+		if err := store.DeletePeer(name); err != nil || len(store.GetPeers()) != 0 {
+			t.Errorf("%s: left %+v, %v", name, store.GetPeers(), err)
+		}
+	}
+}
+
+// An entry without a key takes the next key it is offered, so damage must not turn into that.
+func TestPeerInfo_ADamagedKeyIsAnError(t *testing.T) {
+	for _, key := range []string{`"abc"`, `[1,2]`, `7`} {
+		var p PeerInfo
+		if err := json.Unmarshal([]byte(`{"hostname":"alice","public_key":`+key+`}`), &p); err == nil {
+			t.Errorf("%s was read as %+v", key, p)
+		}
+	}
+	for _, entry := range []string{`{"hostname":"alice"}`, `{"hostname":"alice","public_key":""}`} {
+		var p PeerInfo
+		if err := json.Unmarshal([]byte(entry), &p); err != nil || p.PublicKey != nil {
+			t.Errorf("%s: %+v, %v", entry, p, err)
+		}
+	}
+}
+
+// A peer chooses its host name, and could choose the address of another machine.
+func TestKnownPeer_AClaimedAddressIsNoAddress(t *testing.T) {
+	eve, _ := newKey(t)
+	peers := knownPeers{{ID: "10.0.0.5", HostName: "10.0.0.5", VPNIP: "10.0.0.66", PublicKey: eve}}
+	if _, key := KnownPeer(peers, "10.0.0.5"); key != nil {
+		t.Error("the claimed address leads to the peer")
+	}
+	if _, key := KnownPeer(peers, "10.0.0.66"); !key.Equal(eve) {
+		t.Error("the observed address does not lead to the peer")
 	}
 }

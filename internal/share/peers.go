@@ -180,12 +180,13 @@ func (s *ShareStore) refreshPeer(saved, seen PeerInfo) (PeerInfo, error) {
 // DeletePeer removes the peers that target names. As in matchingPeers, a name the user typed when adding a peer
 // decides alone; addresses, host names and IDs count only when nobody was added under it.
 func (s *ShareStore) DeletePeer(target string) error {
+	target = peerName(target)
 	host := stripPortAndZone(target)
 	return s.updatePeers(func(peers []PeerInfo) ([]PeerInfo, error) {
 		named := func(p PeerInfo) bool { return p.addedAs(target) }
 		if !slices.ContainsFunc(peers, named) {
 			named = func(p PeerInfo) bool {
-				return p.VPNIP == target || p.HostName == target || p.ID == target ||
+				return peerMatchesIdentifier(p, target) ||
 					host != "" && strings.EqualFold(stripPortAndZone(p.VPNIP), host)
 			}
 		}
@@ -203,9 +204,10 @@ func (s *ShareStore) GetPeers() []PeerInfo {
 // sameMachine reports whether peer is an update of saved: it shares a name, an address, or a name the user typed.
 func sameMachine(saved, peer PeerInfo) bool {
 	host := stripPortAndZone(peer.VPNIP)
-	if len(saved.PublicKey) == 0 && len(peer.PublicKey) > 0 {
-		// The first key for an entry inherits the names the user typed for it. What a machine says about itself, or
-		// an address that moved to it, is no ground for that: only the user naming the entry again is.
+	if len(saved.PublicKey) == 0 && len(peer.PublicKey)+len(peer.Addresses) > 0 {
+		// Nobody has proved to be this entry, and the first key it gets inherits the names the user typed for it. What
+		// a machine says about itself, or an address that moved to it, is no ground to join them: only the user naming
+		// the entry again is.
 		return slices.ContainsFunc(peer.Addresses, saved.addedAs) ||
 			len(saved.Addresses) == 0 && slices.ContainsFunc(peer.Addresses, func(a string) bool { return peerMatchesIdentifier(saved, a) })
 	}

@@ -387,8 +387,8 @@ func TestServe_AfterCloseDoesNotStart(t *testing.T) {
 	case <-time.After(3 * time.Second):
 		t.Fatal("Serve started on a closed server")
 	}
-	if _, err := ln.Accept(); err == nil {
-		t.Fatal("the listener is still open")
+	if err := ln.Close(); !errors.Is(err, net.ErrClosed) {
+		t.Fatalf("the listener was still open: %v", err)
 	}
 }
 

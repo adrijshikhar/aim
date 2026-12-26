@@ -12,7 +12,9 @@ import (
 	"time"
 
 	"github.com/aim-cli/aim/internal/logger"
-	_ "modernc.org/sqlite"
+	"github.com/aim-cli/aim/internal/merge"
+	"modernc.org/sqlite"
+	sqlitelib "modernc.org/sqlite/lib"
 )
 
 type ShareDB struct {
@@ -28,6 +30,12 @@ func NewShareDB(aimDir string) (*ShareDB, error) {
 	}
 
 	dbPath := filepath.Join(aimDir, "share.db")
+	// One process at a time sets the database up. Two at once can lock each other out, or both repair a damaged file.
+	lock, err := merge.LockExclusive(dbPath+".lock", storeLockTimeout)
+	if err != nil {
+		return nil, fmt.Errorf("lock the share database: %w", err)
+	}
+	defer func() { _ = lock.Unlock() }()
 	db, err := sql.Open("sqlite", dbPath)
 	if err != nil {
 		return nil, fmt.Errorf("failed to open sqlite database: %w", err)
@@ -43,6 +51,9 @@ func NewShareDB(aimDir string) (*ShareDB, error) {
 
 	if err := sdb.initSchema(); err != nil {
 		_ = db.Close()
+		if !isDamaged(err) {
+			return nil, fmt.Errorf("failed to initialize schema: %w", err)
+		}
 		// Auto-recovery: if database file is corrupt, quarantine it and initialize a clean database
 		backupPath := fmt.Sprintf("%s.corrupt.%d", dbPath, time.Now().UnixNano())
 		_ = os.Rename(dbPath, backupPath)
@@ -75,13 +86,24 @@ func NewShareDB(aimDir string) (*ShareDB, error) {
 	return sdb, nil
 }
 
+// isDamaged reports whether SQLite found the file itself to be broken. A database that another process has locked is
+// not: moved aside, it would take the requests and the audit log with it while that process uses it.
+func isDamaged(err error) bool {
+	var failure *sqlite.Error
+	if !errors.As(err, &failure) {
+		return false
+	}
+	code := failure.Code() & 0xff // without the extended part
+	return code == sqlitelib.SQLITE_CORRUPT || code == sqlitelib.SQLITE_NOTADB
+}
+
 func (s *ShareDB) initSchema() error {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 
 	pragmas := []string{
+		"PRAGMA busy_timeout=5000;", // first: switching to WAL needs the lock that another process can hold
 		"PRAGMA journal_mode=WAL;",
-		"PRAGMA busy_timeout=5000;",
 		"PRAGMA synchronous=NORMAL;",
 		"PRAGMA foreign_keys=ON;",
 	}
@@ -242,7 +264,7 @@ func (s *ShareDB) SaveRequest(ctx context.Context, req ShareRequestRecord) error
 		req.CreatedAt = time.Now()
 	}
 	if req.ExpiresAt.IsZero() {
-		req.ExpiresAt = req.CreatedAt.Add(30 * time.Minute)
+		req.ExpiresAt = req.CreatedAt.Add(RequestLifetime)
 	}
 	if req.Status == "" {
 		req.Status = "pending"

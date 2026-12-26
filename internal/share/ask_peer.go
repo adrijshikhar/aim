@@ -6,6 +6,7 @@ import (
 	"crypto/ed25519"
 	"errors"
 	"fmt"
+	"net"
 	"slices"
 	"strings"
 	"time"
@@ -73,9 +74,15 @@ func peerAddresses(peers PeerSource, name string) []string {
 	if err != nil || strings.Contains(name, ":") || peer.addedAs(name) {
 		add(name)
 	}
+	belongsToPeer := func(address string) bool {
+		owner, ownerErr := pinnedPeer(peers, address)
+		return ownerErr == nil && owner.PublicKey.Equal(peer.PublicKey)
+	}
 	if err == nil {
-		for _, address := range append([]string{peer.VPNIP, peer.HostName}, peer.Addresses...) {
-			if owner, err := pinnedPeer(peers, address); err == nil && owner.PublicKey.Equal(peer.PublicKey) {
+		// An address with a port comes first: the user typed it because the peer does not listen on the usual one.
+		withPort := slices.DeleteFunc(slices.Clone(peer.Addresses), func(a string) bool { return !hasPort(a) })
+		for _, address := range slices.Concat(withPort, []string{peer.VPNIP, peer.HostName}, peer.Addresses) {
+			if belongsToPeer(address) {
 				add(address)
 			}
 		}
@@ -88,10 +95,55 @@ func peerAddresses(peers PeerSource, name string) []string {
 	return addresses
 }
 
+func hasPort(address string) bool {
+	_, _, err := net.SplitHostPort(address)
+	return err == nil
+}
+
+// AskLender is AskPeer for the lender of a lease. It asks nobody when the lender's name leads to another key than the
+// one the lease was accepted with: another machine can go by that name or address by now.
+func AskLender[T any](ctx context.Context, peers PeerSource, lease *LeaseMeta, timeout time.Duration, ask func(ctx context.Context, address string) (T, error)) (T, string, error) {
+	name, key := lease.Lender(peers)
+	if _, saved := KnownPeer(peers, name); key == nil && saved != nil {
+		var none T
+		return none, "", &peerTrustError{ErrPeerKeyMismatch, fmt.Sprintf(
+			"%s is saved with another identity key than the one this profile was lent with, so aim sent nothing; "+
+				"if your teammate confirms the new key, ask for a new lease with 'aim share request %s %s'",
+			name, ShellWord(name), ShellWord(lease.SourceProfile))}
+	}
+	return AskPeer(ctx, peers, name, timeout, ask)
+}
+
 // Lender returns the name and the saved key of the peer that lent this lease. The key is nil when none is saved.
 func (m *LeaseMeta) Lender(peers PeerSource) (string, ed25519.PublicKey) {
-	// The name the user borrowed under comes first: the key saved for it is the one the lease was accepted with.
-	return KnownPeer(peers, m.SourcePeer, m.LenderNodeID)
+	if len(m.LenderKey) != ed25519.PublicKeySize {
+		// Installed by an older version. The name the user borrowed under comes first: the key saved for it is the
+		// one the lease was accepted with.
+		return KnownPeer(peers, m.SourcePeer, m.LenderNodeID)
+	}
+	if name := PeerWithKey(peers, m.LenderKey, m.SourcePeer, m.LenderNodeID); name != "" {
+		return name, m.LenderKey
+	}
+	return cmp.Or(m.SourcePeer, m.LenderNodeID), nil
+}
+
+// PeerWithKey returns a name that leads to the saved peer with key: the first of names that does, or one the peer is
+// saved under. It is empty when there is none.
+func PeerWithKey(peers PeerSource, key ed25519.PublicKey, names ...string) string {
+	if peers == nil || len(key) != ed25519.PublicKeySize {
+		return ""
+	}
+	for _, p := range peers.GetPeers() {
+		if key.Equal(p.PublicKey) {
+			names = slices.Concat(names, p.Addresses, []string{p.VPNIP, p.HostName})
+		}
+	}
+	for _, name := range names {
+		if _, found := KnownPeer(peers, name); key.Equal(found) {
+			return name
+		}
+	}
+	return ""
 }
 
 // KnownPeer returns the first of names that a key is saved for, and that key. Without one it returns the first name

@@ -223,8 +223,11 @@ func TestLeaseManagerPathTraversalRejection(t *testing.T) {
 		},
 	}
 	_, err = installTestLease(mgr, "", "permanent_user", respPerm)
-	if err == nil {
-		t.Fatalf("expected InstallLease to reject overwriting permanent user profile")
+	if err == nil || !strings.Contains(err.Error(), "is not a leased p") {
+		t.Fatalf("expected InstallLease to reject overwriting permanent user profile, got: %v", err)
+	}
+	if data, err := os.ReadFile(filepath.Join(permDir, "user_data.txt")); err != nil || string(data) != "vital data" {
+		t.Errorf("the permanent profile now holds %q, %v", data, err)
 	}
 }
 
@@ -1033,7 +1036,7 @@ func TestReleaseLease_TellsTheLenderOverTLS(t *testing.T) {
 		t.Fatal(err)
 	}
 	mgr.WaitForNotices()
-	if got, _ := told.Load().(string); !strings.HasPrefix(got, "/api/share/lease/release ") || !strings.Contains(got, `"lease_id":"ls-1"`) {
+	if got, _ := told.Load().(string); !strings.HasPrefix(got, "/api/share/lease/release ") || !strings.Contains(got, `"lease_id":"ls-1"`) || !strings.Contains(got, `"borrower_id":"borrower"`) {
 		t.Errorf("the lender was told %q", got)
 	}
 }

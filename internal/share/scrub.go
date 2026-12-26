@@ -4,10 +4,12 @@ import (
 	"cmp"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"path"
 	"strings"
+	"syscall"
 )
 
 // scrubbedFiles are all credential files that any version of aim lent.
@@ -37,25 +39,14 @@ func (m *LeaseManager) ScrubCredentials(targetDir string) error {
 }
 
 func scrubFiles(targetDir string, files []string) error {
-	before, err := os.Lstat(targetDir)
+	root, err := openRealRoot(targetDir)
 	if errors.Is(err, fs.ErrNotExist) {
 		return nil
 	}
 	if err != nil {
-		return err
-	}
-	if !before.IsDir() {
-		return fmt.Errorf("credentials not scrubbed: %s is not a real directory", targetDir)
-	}
-	root, err := os.OpenRoot(targetDir)
-	if err != nil {
-		return err
+		return fmt.Errorf("credentials not scrubbed: %w", err)
 	}
 	defer func() { _ = root.Close() }()
-	// OpenRoot follows a link that took the directory's place after the check above.
-	if opened, err := root.Stat("."); err != nil || !os.SameFile(before, opened) {
-		return fmt.Errorf("credentials not scrubbed: %s: %w", targetDir, cmp.Or(err, errReplaced))
-	}
 
 	var errs []error
 	for _, rel := range files {
@@ -64,6 +55,27 @@ func scrubFiles(targetDir string, files []string) error {
 		}
 	}
 	return errors.Join(errs...)
+}
+
+// openRealRoot opens a directory that is no link.
+func openRealRoot(path string) (*os.Root, error) {
+	before, err := os.Lstat(path)
+	if err != nil {
+		return nil, err
+	}
+	if !before.IsDir() {
+		return nil, fmt.Errorf("%s is not a real directory", path)
+	}
+	root, err := os.OpenRoot(path)
+	if err != nil {
+		return nil, err
+	}
+	// OpenRoot follows a link that took the directory's place after the check above.
+	if opened, err := root.Stat("."); err != nil || !os.SameFile(before, opened) {
+		_ = root.Close()
+		return nil, fmt.Errorf("%s: %w", path, cmp.Or(err, errReplaced))
+	}
+	return root, nil
 }
 
 // scrubLentFile zeroes and removes one file of a leased profile. Launching an agent links parts of the profile,
@@ -142,7 +154,18 @@ func openRealChild(dir *os.Root, name string) (*os.Root, error) {
 	return child, nil
 }
 
-// zeroFile overwrites the file that before describes, and no other that has taken its name since.
+// maxZeroed bounds the overwriting: a sparse file can claim more than the disk holds. No login is that large.
+const maxZeroed = 64 << 20
+
+type zeros struct{}
+
+func (zeros) Read(p []byte) (int, error) {
+	clear(p)
+	return len(p), nil
+}
+
+// zeroFile overwrites the file that before describes, and no other that has taken its name since. A file with a second
+// name elsewhere is left as it is: that name can be the borrower's own login.
 func zeroFile(dir *os.Root, name string, before fs.FileInfo) error {
 	f, err := dir.OpenFile(name, os.O_WRONLY, 0)
 	if err != nil {
@@ -152,8 +175,13 @@ func zeroFile(dir *os.Root, name string, before fs.FileInfo) error {
 	if err == nil && !os.SameFile(before, opened) {
 		err = errReplaced
 	}
-	if err == nil {
-		_, err = f.Write(make([]byte, opened.Size()))
+	if err == nil && !hasOtherNames(opened) {
+		_, err = io.CopyN(f, zeros{}, min(opened.Size(), maxZeroed))
 	}
 	return errors.Join(err, f.Close())
+}
+
+func hasOtherNames(info fs.FileInfo) bool {
+	stat, ok := info.Sys().(*syscall.Stat_t)
+	return ok && stat.Nlink > 1
 }

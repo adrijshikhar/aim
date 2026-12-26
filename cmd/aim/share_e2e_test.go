@@ -24,6 +24,7 @@ func setupIsolatedNode(t *testing.T, nodeName string) (string, *profile.ProfileM
 	t.Setenv("AIM_HOME", dir)
 	pm := profile.NewProfileManager(dir)
 	store := share.NewStore(dir)
+	t.Cleanup(func() { _ = store.Close() })
 	return dir, pm, store
 }
 

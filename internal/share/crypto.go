@@ -51,7 +51,8 @@ func readNodeKey(path string) (ed25519.PrivateKey, error) {
 	if err != nil {
 		return nil, fmt.Errorf("read identity key: %w", err)
 	}
-	if len(data) != ed25519.PrivateKeySize {
+	// The second half of the file is the public key. If it does not belong to the first, no peer could verify this node.
+	if len(data) != ed25519.PrivateKeySize || !bytes.Equal(data, ed25519.NewKeyFromSeed(data[:ed25519.SeedSize])) {
 		return nil, fmt.Errorf("identity key %s is damaged; restore it from a backup, or delete it to get a new identity, "+
 			"which every teammate then has to add again", path)
 	}

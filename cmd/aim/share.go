@@ -188,13 +188,13 @@ func newShareStatusCmd(pm *profile.ProfileManager) *cobra.Command {
 func newShareListCmd(pm *profile.ProfileManager) *cobra.Command {
 	return &cobra.Command{
 		Use:   "list",
-		Short: "Discover peers and available shared profiles",
+		Short: "List saved peers and the profiles they share",
 		RunE: func(cmd *cobra.Command, args []string) error {
 			store := share.NewStore(shareBaseDir(pm))
 			defer func() { _ = store.Close() }()
 			peers := store.GetPeers()
 			if len(peers) == 0 {
-				fmt.Fprintln(cmd.OutOrStdout(), "No peers discovered yet. Use 'aim share peer add <vpn-ip>' or ensure teammates are on the VPN.")
+				_, _ = fmt.Fprintln(cmd.OutOrStdout(), "No peers added yet. Use 'aim share peer add <ip-or-host>'.")
 				return nil
 			}
 			fmt.Fprintln(cmd.OutOrStdout(), presenter.RenderPeersTable(cmd.OutOrStdout(), peers))
@@ -288,16 +288,16 @@ func newShareRequestCmd(pm *profile.ProfileManager) *cobra.Command {
 				return fmt.Errorf("failed to install credentials: %w", err)
 			}
 
-			runAgent := resp.Agent
-			if runAgent == "" {
-				runAgent = agent
+			runAgent := cmp.Or(resp.Agent, agent)
+			if meta, err := mgr.GetLeaseMeta(localName); err == nil {
+				runAgent = meta.RunAgent()
 			}
 
 			fmt.Fprintf(cmd.OutOrStdout(), "%s Lease granted until %s\n",
 				lipgloss.NewStyle().Foreground(tui.StatusGreen).Render("✔"),
 				resp.ExpiresAt.Format(time.RFC1123))
 			fmt.Fprintf(cmd.OutOrStdout(), "Run natively with: %s\n",
-				lipgloss.NewStyle().Foreground(tui.AccentCyan).Render(fmt.Sprintf("aim run %s %s", runAgent, localName)))
+				lipgloss.NewStyle().Foreground(tui.AccentCyan).Render(fmt.Sprintf("aim run %s %s", runAgent, share.ShellWord(localName))))
 			return nil
 		},
 	}
@@ -336,17 +336,19 @@ func newShareRenewCmd(pm *profile.ProfileManager) *cobra.Command {
 				}
 			}
 
-			if meta != nil && meta.SourcePeer != "" && meta.SourceProfile != "" {
-				peer = meta.SourcePeer
-				profileName = meta.SourceProfile
-			} else if strings.Contains(profArg, "/") {
+			if strings.Contains(profArg, "/") {
 				parts := strings.SplitN(profArg, "/", 2)
 				peer, profileName = parts[0], parts[1]
 			} else if strings.Contains(profArg, ":") {
 				lastIdx := strings.LastIndex(profArg, ":")
 				peer, profileName = profArg[:lastIdx], profArg[lastIdx+1:]
-			} else {
-				return fmt.Errorf("could not resolve lease peer for profile %q: please specify <peer>:<profile>", profArg)
+			}
+			if meta == nil && peer != "" && profileName != "" {
+				// The user can spell the peer as it was added, but the lease is installed under a simpler name.
+				meta, _ = mgr.GetLeaseMeta(share.LocalLeaseName(peer, profileName))
+			}
+			if meta != nil && meta.SourcePeer != "" && meta.SourceProfile != "" {
+				peer, profileName = meta.SourcePeer, meta.SourceProfile
 			}
 
 			if peer == "" || profileName == "" {
@@ -362,14 +364,10 @@ func newShareRenewCmd(pm *profile.ProfileManager) *cobra.Command {
 				_ = store.Close()
 			}()
 			client := share.NewClient(4319, store)
-			// A peer that the lease does not name any more, because it was added again, is still known by its ID.
 			// The renewal asks for the agent that was lent, so that no other login comes in its place.
-			lender, agent := peer, "all"
-			if meta != nil {
-				lender, _ = meta.Lender(store)
-				agent = cmp.Or(meta.Agent, agent)
-			}
-			resp, targetHost, err := share.AskPeer(cmd.Context(), store, lender, 5*time.Second, func(ctx context.Context, address string) (*share.LeaseResponse, error) {
+			lease := cmp.Or(meta, &share.LeaseMeta{SourcePeer: peer, SourceProfile: profileName})
+			agent := cmp.Or(lease.Agent, "all")
+			resp, targetHost, err := share.AskLender(cmd.Context(), store, lease, 5*time.Second, func(ctx context.Context, address string) (*share.LeaseResponse, error) {
 				return client.RequestLease(ctx, address, profileName, agent, hours)
 			})
 			if err != nil {
@@ -521,7 +519,7 @@ func newSharePeerCmd(pm *profile.ProfileManager) *cobra.Command {
 			defer func() { _ = store.Close() }()
 			peers := store.GetPeers()
 			if len(peers) == 0 {
-				fmt.Fprintln(cmd.OutOrStdout(), "No peers discovered yet.")
+				_, _ = fmt.Fprintln(cmd.OutOrStdout(), "No peers added yet.")
 				return nil
 			}
 			fmt.Fprintln(cmd.OutOrStdout(), presenter.RenderPeersTable(cmd.OutOrStdout(), peers))

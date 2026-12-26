@@ -87,6 +87,15 @@ func pinnedPeer(source PeerSource, target string) (PeerInfo, error) {
 			"run 'aim share peer add %s' first and compare the key fingerprint with your teammate", name, ShellWord(name))}
 }
 
+// isSaved reports whether target names a saved peer, with a key or without.
+func isSaved(source PeerSource, target string) bool {
+	if source == nil {
+		return false
+	}
+	known, name := source.GetPeers(), peerName(target)
+	return len(matchingPeers(known, name)) > 0 || len(matchingPeers(known, extractAddrHost(name))) > 0
+}
+
 // peerName is target as the user knows it: without the scheme and path of a URL.
 func peerName(target string) string {
 	if u, err := url.Parse(target); err == nil && u.Host != "" {
@@ -145,7 +154,7 @@ func (c *Client) sendPinned(ctx context.Context, target, method, path string, bo
 		return nil, fmt.Errorf("invalid peer address: %w", err)
 	}
 	peer, err := pinnedPeer(c.peers, target)
-	if errors.Is(err, ErrPeerNotPinned) && base.Scheme == "http" && isLoopbackHost(base.Hostname()) {
+	if errors.Is(err, ErrPeerNotPinned) && base.Scheme == "http" && isLoopbackHost(base.Hostname()) && !isSaved(c.peers, target) {
 		return c.send(ctx, base, nil, method, path, body)
 	}
 	if err != nil {
@@ -154,12 +163,16 @@ func (c *Client) sendPinned(ctx context.Context, target, method, path string, bo
 	return c.send(ctx, secured(base), pinnedTLSConfig(peerName(target), peer), method, path, body)
 }
 
-// send makes one request to base. A nil tlsConfig means the protocol's usual rules.
+// send makes one request to base: over TLS as tlsConfig says, or without one to this machine alone.
 func (c *Client) send(ctx context.Context, base *url.URL, tlsConfig *tls.Config, method, path string, body []byte) (*http.Response, error) {
 	var connected atomic.Bool
 	ctx = httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{
 		GotConn: func(httptrace.GotConnInfo) { connected.Store(true) }, // after the TLS handshake
 	})
+	dial := c.dialContext
+	if tlsConfig == nil {
+		dial = loopbackOnly(dial)
+	}
 	req, err := http.NewRequestWithContext(ctx, method, base.String()+path, bytes.NewReader(body))
 	if err != nil {
 		return nil, err
@@ -174,7 +187,7 @@ func (c *Client) send(ctx context.Context, base *url.URL, tlsConfig *tls.Config,
 		// No Proxy: a teammate is reached directly, and the lender needs to see the borrower's own address.
 		// No keep-alive: a Client serves one command or web request, and an idle connection would outlive it.
 		Transport: &http.Transport{
-			DialContext:       c.dialContext,
+			DialContext:       dial,
 			TLSClientConfig:   tlsConfig,
 			DisableKeepAlives: true,
 		},
@@ -206,6 +219,26 @@ func secured(base *url.URL) *url.URL {
 	}
 	u.Scheme = "https"
 	return &u
+}
+
+type dialFunc = func(ctx context.Context, network, addr string) (net.Conn, error)
+
+// loopbackOnly refuses connections that leave this machine: the name localhost can be made to lead elsewhere.
+func loopbackOnly(dial dialFunc) dialFunc {
+	if dial == nil {
+		dial = new(net.Dialer).DialContext
+	}
+	return func(ctx context.Context, network, addr string) (net.Conn, error) {
+		conn, err := dial(ctx, network, addr)
+		if err != nil {
+			return nil, err
+		}
+		if remote, _, err := net.SplitHostPort(conn.RemoteAddr().String()); err != nil || !isLoopbackHost(remote) {
+			_ = conn.Close()
+			return nil, fmt.Errorf("%s does not lead to this machine", addr)
+		}
+		return conn, nil
+	}
 }
 
 func isLoopbackHost(host string) bool {

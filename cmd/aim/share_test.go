@@ -107,6 +107,7 @@ func TestShareRenewCommand_WithMockServer(t *testing.T) {
 	var mu sync.Mutex
 	requestCount := 0
 	pollCount := 0
+	var lastAgent string
 
 	pub, priv, _ := ed25519.GenerateKey(rand.Reader)
 	borrowerHost, _ := os.Hostname()
@@ -123,6 +124,7 @@ func TestShareRenewCommand_WithMockServer(t *testing.T) {
 			requestCount++
 			var req share.LeaseRequest
 			_ = json.NewDecoder(r.Body).Decode(&req)
+			lastAgent = req.Agent
 
 			if req.ProfileName == "pending-work" {
 				w.Header().Set("Content-Type", "application/json")
@@ -166,7 +168,7 @@ func TestShareRenewCommand_WithMockServer(t *testing.T) {
 		if r.URL.Path == "/api/share/poll" {
 			pollCount++
 			pollExp := time.Now().Add(2 * time.Hour)
-			pollSig := share.SignLease(priv, "ls_poll_approved", tsAddr, borrowerHost, "work", "claude", pollExp.UTC().Format(time.RFC3339))
+			pollSig := share.SignLease(priv, "ls_poll_approved", tsAddr, borrowerHost, "pending-work", "claude", pollExp.UTC().Format(time.RFC3339))
 			w.Header().Set("Content-Type", "application/json")
 			_ = json.NewEncoder(w).Encode(share.LeaseResponse{
 				Status:       "approved",
@@ -174,7 +176,7 @@ func TestShareRenewCommand_WithMockServer(t *testing.T) {
 				LenderNodeID: tsAddr,
 				BorrowerID:   borrowerHost,
 				Signature:    pollSig,
-				ProfileName:  "work",
+				ProfileName:  "pending-work",
 				Agent:        "claude",
 				ExpiresAt:    pollExp,
 				Payload: &share.SharePayload{
@@ -333,6 +335,9 @@ func TestShareRenewCommand_WithMockServer(t *testing.T) {
 
 	if err := cmd.Execute(); err != nil {
 		t.Fatalf("expected successful renewal with slash format, got err: %v", err)
+	}
+	if lastAgent != "claude" {
+		t.Errorf("the renewal asked for %q, want the agent that was lent", lastAgent)
 	}
 	if !strings.Contains(buf.String(), "Successfully renewed lease") {
 		t.Errorf("expected success message, got: %s", buf.String())

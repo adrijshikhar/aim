@@ -6,6 +6,7 @@ import (
 	"crypto/rand"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"math/big"
@@ -263,9 +264,41 @@ func TestHandleRequestShareLease_GoesToTheSelectedPeer(t *testing.T) {
 	}
 	w := httptest.NewRecorder()
 	srv.handleRequestShareLease(w, httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/api/share/request",
-		strings.NewReader(`{"peer":"bobs-mac","address":"`+address+`","profile":"work","agent":"claude","hours":2}`)))
+		strings.NewReader(`{"peer":"bobs-mac","public_key":"`+hex.EncodeToString(selected.PublicKey())+`","profile":"work","agent":"claude","hours":2}`)))
 	if w.Code != http.StatusOK || len(selected.GetPendingRequests()) != 1 {
 		t.Errorf("got %d: %s, with %d requests at the selected peer", w.Code, w.Body, len(selected.GetPendingRequests()))
+	}
+
+	// The peer was replaced after the user selected it.
+	w = httptest.NewRecorder()
+	srv.handleRequestShareLease(w, httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/api/share/request",
+		strings.NewReader(`{"peer":"bobs-mac","public_key":"`+hex.EncodeToString(newPeerKey(t))+`","profile":"work","agent":"claude","hours":2}`)))
+	if w.Code != http.StatusConflict {
+		t.Errorf("got %d: %s, want a conflict", w.Code, w.Body)
+	}
+}
+
+// The address that took the request can belong to another machine when the user asks how it went.
+func TestHandlePollShareRequest_AsksThePeerAndNotItsOldAddress(t *testing.T) {
+	_, impostorStore, oldAddress := serveNode(t, "eve")
+	lender, lenderStore, address := serveNode(t, "alice")
+	srv, store := newTestShareWebServer(t)
+	if err := store.SavePeer(share.PeerInfo{ID: "alice", HostName: "alice", VPNIP: address, PublicKey: lender.PublicKey()}); err != nil {
+		t.Fatal(err)
+	}
+	rec := share.ShareRequestRecord{ID: "req-1", PeerID: "alice", PeerIP: oldAddress, ProfileName: "work", Agent: "codex", RequestedHours: 2, Status: "pending", CreatedAt: time.Now(), ExpiresAt: time.Now().Add(time.Hour)}
+	outgoing, atLender, atImpostor := rec, rec, rec
+	outgoing.Direction, atLender.Direction, atImpostor.Direction = "outgoing", "incoming", "incoming"
+	atImpostor.Status, atImpostor.ErrorMessage = "denied", "eve says no"
+	for s, r := range map[*share.ShareStore]share.ShareRequestRecord{store: outgoing, lenderStore: atLender, impostorStore: atImpostor} {
+		if err := s.SaveShareRequest(r); err != nil {
+			t.Fatal(err)
+		}
+	}
+	w := httptest.NewRecorder()
+	srv.handlePollShareRequest(w, httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/api/share/request/poll", strings.NewReader(`{"request_id":"req-1"}`)))
+	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"pending"`) {
+		t.Errorf("got %d: %s, want alice's answer", w.Code, w.Body)
 	}
 }
 
@@ -281,11 +314,15 @@ func TestRefreshGrantedLeases_AsksOnlyTheBorrower(t *testing.T) {
 	for _, tt := range []struct {
 		name, borrowerIP string
 		peers            []share.PeerInfo
+		age              time.Duration
+		autoApproved     bool
 		wantEnded        bool
 	}{
-		{"the borrower gave it back", address, []share.PeerInfo{reachable("bob"), elsewhere("eve")}, true},
-		{"another saved peer has the address", address, []share.PeerInfo{elsewhere("bob"), reachable("eve")}, false},
-		{"an unknown machine called itself like a saved peer", "10.255.255.1", []share.PeerInfo{reachable("bob")}, false},
+		{"the borrower gave it back", address, []share.PeerInfo{reachable("bob"), elsewhere("eve")}, time.Hour, false, true},
+		{"another saved peer has the address", address, []share.PeerInfo{elsewhere("bob"), reachable("eve")}, time.Hour, false, false},
+		{"an unknown machine called itself like a saved peer", "10.255.255.1", []share.PeerInfo{reachable("bob")}, time.Hour, false, false},
+		{"the borrower has not collected it yet", address, []share.PeerInfo{reachable("bob")}, 5 * time.Minute, false, false},
+		{"the borrower got it with the answer", address, []share.PeerInfo{reachable("bob")}, 5 * time.Minute, true, true},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			_, store := newTestShareWebServer(t)
@@ -294,7 +331,7 @@ func TestRefreshGrantedLeases_AsksOnlyTheBorrower(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			granted := []share.GrantedLease{{LeaseID: "ls-1", BorrowerID: "bob", BorrowerIP: tt.borrowerIP, ExpiresAt: time.Now().Add(time.Hour)}}
+			granted := []share.GrantedLease{{LeaseID: "ls-1", BorrowerID: "bob", BorrowerIP: tt.borrowerIP, GrantedAt: time.Now().Add(-tt.age), AutoApproved: tt.autoApproved, ExpiresAt: time.Now().Add(time.Hour)}}
 			refreshGrantedLeases(t.Context(), store, granted, time.Now())
 			if granted[0].Revoked != tt.wantEnded {
 				t.Errorf("ended = %v, want %v", granted[0].Revoked, tt.wantEnded)

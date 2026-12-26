@@ -112,7 +112,7 @@ aim share disable work                                          # stop sharing a
 aim share peer add 10.8.19.251
 aim share peer add teammate-mac.local
 
-# 4. Discover online teammates and their exposed profiles
+# 4. List your teammates and the profiles they share
 aim share list
 
 # 5. Borrow a profile lease from a teammate
@@ -126,7 +126,7 @@ aim share status
 aim share release teammate-mac:work
 ```
 
-**Encrypted transport.** Between machines, credentials travel only over TLS 1.3, and only from the machine whose identity key you saved. Plain HTTP is left for connections within one machine (loopback). `aim share peer add` saves the key it sees on first contact and refuses a different one for that peer later, so check that first contact once: it prints the peer's key fingerprint (the dashboard shows it too when you connect a teammate), and `aim share status` on your teammate's machine must show the same `SHA256:...` value as its own. Compare them in person or by phone. If they differ, or if aim later warns about a possible interception, remove the peer with `aim share peer rm` and sort it out before you add it again.
+**Encrypted transport.** Between machines, credentials travel only over TLS 1.3, and only from the machine whose identity key you saved. Plain HTTP is left for connections within one machine (loopback) and for the first contact with a new teammate, which carries no credentials: `aim share peer add` asks the address who it is, saves the key it gets and refuses a different one for that peer later. Check that first contact once: it prints the peer's key fingerprint (the dashboard shows it too when you connect a teammate), and `aim share status` on your teammate's machine must show the same `SHA256:...` value as its own. Compare them in person or by phone. If they differ, or if aim later warns about a possible interception, remove the peer with `aim share peer rm` and sort it out before you add it again.
 
 **What a lease carries.** Only the login of the agent you ask for, including its refresh token, and for Claude also the account details and the onboarding state. If the profile is not signed in to that agent, the request fails. MCP servers, hooks, project paths, Codex `config.toml` and Google Cloud credentials are not lent, and the borrower's aim drops them if a lender sends them anyway.
 
@@ -134,7 +134,7 @@ Lender and borrower both need a version of aim newer than 0.22.3. If either side
 
 **Auto-approve lends to the whole network.** The lender does not verify who asks: with `--auto-approve`, any device on your LAN or VPN can borrow the profile, and the name shown in a manual request is only what the requester claims. Use manual approval on networks you do not fully trust, and check with your teammate before you approve.
 
-You can also manage network mesh policies, live peer discovery, active borrower leases, and audit logs graphically via the Web Dashboard at `http://localhost:18480/network`.
+You can also manage network mesh policies, saved teammates, active borrower leases, and audit logs graphically via the Web Dashboard at `http://localhost:18480/network`.
 
 ### TUI
 

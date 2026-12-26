@@ -127,6 +127,12 @@ func (d *DiscoveryService) PingPeerWithURL(ctx context.Context, rawURL string) (
 	if err != nil {
 		return nil, err
 	}
+	// Whoever names a key that is saved already could change what is shown for that peer, so it has to prove the key.
+	if d.store != nil && len(peer.PublicKey) > 0 && slices.ContainsFunc(d.store.GetPeers(), func(p PeerInfo) bool { return peer.PublicKey.Equal(p.PublicKey) }) {
+		if peer, err = d.pingSaved(ctx, *peer, rawURL); err != nil {
+			return nil, err
+		}
+	}
 	if d.store != nil {
 		saved, err := d.store.savePeer(*peer)
 		if err != nil {
@@ -166,6 +172,9 @@ func (d *DiscoveryService) ping(ctx context.Context, client *http.Client, rawURL
 		return nil, err
 	}
 	resp, err := client.Do(req)
+	if errors.Is(err, http.ErrSchemeMismatch) {
+		return nil, plainOnlyError(req.URL.Host)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -183,6 +192,10 @@ func (d *DiscoveryService) ping(ctx context.Context, client *http.Client, rawURL
 		return nil, err
 	}
 	dialed := req.URL.Hostname()
+	address := dialed
+	if port := req.URL.Port(); port != "" && port != strconv.Itoa(d.port) {
+		address = net.JoinHostPort(dialed, port)
+	}
 	return &PeerInfo{
 		ID:             pr.NodeID,
 		HostName:       pr.HostName,
@@ -192,7 +205,7 @@ func (d *DiscoveryService) ping(ctx context.Context, client *http.Client, rawURL
 		Profiles:       pr.Profiles,
 		SharedProfiles: pr.SharedProfiles,
 		PublicKey:      pr.PublicKey,
-		Addresses:      []string{dialed},
+		Addresses:      []string{address},
 	}, nil
 }
 
@@ -249,6 +262,11 @@ func (d *DiscoveryService) refresh(ctx context.Context, peer PeerInfo) PeerInfo 
 	defer cancel()
 
 	var targets []string
+	for _, address := range append([]string{peer.VPNIP}, peer.Addresses...) {
+		if hasPort(address) && !slices.Contains(targets, address) {
+			targets = append(targets, address)
+		}
+	}
 	for _, name := range append([]string{peer.HostName, peer.VPNIP}, peer.Addresses...) {
 		if host := stripPortAndZone(name); host != "" && !slices.Contains(targets, host) {
 			targets = append(targets, host)

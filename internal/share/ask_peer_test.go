@@ -137,3 +137,40 @@ func TestAskPeer_WithoutAnAddressIsAnError(t *testing.T) {
 		t.Error("no error")
 	}
 }
+
+// The names of a lender can lead to another saved peer after the lease was made.
+func TestAskLender_FollowsTheKeyAndNotTheName(t *testing.T) {
+	alice, _ := newKey(t)
+	eve, _ := newKey(t)
+	lease := &LeaseMeta{SourcePeer: "10.0.0.5", LenderNodeID: "alice", SourceProfile: "work", LenderKey: alice}
+	ask := func(peers knownPeers) ([]string, error) {
+		var asked []string
+		_, _, err := AskLender(t.Context(), peers, lease, time.Second, func(_ context.Context, address string) (bool, error) {
+			asked = append(asked, address)
+			return true, nil
+		})
+		return asked, err
+	}
+	moved := knownPeers{
+		{ID: "eve", HostName: "eve", VPNIP: "10.0.0.5", PublicKey: eve},
+		{ID: "a", HostName: "a.example", VPNIP: "10.0.0.9", PublicKey: alice},
+	}
+	if asked, err := ask(moved); err != nil || !slices.Equal(asked, []string{"10.0.0.9"}) {
+		t.Errorf("asked %q, %v, want the machine with the lender's key", asked, err)
+	}
+	if asked, err := ask(moved[:1]); !IsPeerTrustError(err) || len(asked) != 0 || !strings.Contains(err.Error(), "aim share request") {
+		t.Errorf("asked %q, %v, want nobody and a hint", asked, err)
+	}
+}
+
+func TestLocalLeaseName(t *testing.T) {
+	for _, tt := range [][3]string{
+		{"alices-mac.local", "work", "alices-mac:work"},
+		{"10.8.0.5", "team/work", "10-8-0-5:team-work"},
+		{"", "work", "work"},
+	} {
+		if got := LocalLeaseName(tt[0], tt[1]); got != tt[2] {
+			t.Errorf("%s, %s: %s, want %s", tt[0], tt[1], got, tt[2])
+		}
+	}
+}

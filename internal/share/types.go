@@ -107,6 +107,10 @@ func (p *PeerInfo) UnmarshalJSON(data []byte) error {
 				p.PublicKey = ed25519.PublicKey(b)
 			}
 		}
+		// Without this, a damaged key would leave an entry that takes the next key it is offered.
+		if p.PublicKey == nil && raw.RawPubKey != "" {
+			return fmt.Errorf("the public key of peer %q is damaged", raw.HostName)
+		}
 	}
 	return nil
 }
@@ -140,6 +144,9 @@ type PendingRequestInfo struct {
 	CreatedAt time.Time    `json:"created_at"`
 	ExpiresAt time.Time    `json:"expires_at"`
 }
+
+// RequestLifetime is how long a lease request waits for approval, and then for the borrower to collect the lease.
+const RequestLifetime = 30 * time.Minute
 
 type ShareRequestRecord struct {
 	ID             string    `json:"id"`

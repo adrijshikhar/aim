@@ -199,7 +199,7 @@ func executeHookGuardForDir(aimDir, profDir, profName string, stdinBytes []byte,
 			profName, reason,
 			lipgloss.NewStyle().Foreground(tui.StatusYellow).Render("[aim]"),
 			lipgloss.NewStyle().Foreground(tui.AccentCyan).Render("[aim]"),
-			profName,
+			share.ShellWord(profName),
 		)
 		fmt.Fprint(out, banner)
 		return &ExitError{Code: 1}

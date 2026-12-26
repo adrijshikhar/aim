@@ -137,3 +137,26 @@ func TestScrubCredentials_RefusesALinkedProfile(t *testing.T) {
 		t.Errorf("the personal login is now %q, %v", got, err)
 	}
 }
+
+// The second name of a file can be the borrower's own login.
+func TestScrubCredentials_LeavesAHardLinkedLogin(t *testing.T) {
+	home, lease := t.TempDir(), t.TempDir()
+	own := filepath.Join(home, "auth.json")
+	writeTestFile(t, own, "own login")
+	linked := filepath.Join(lease, ".codex", "auth.json")
+	if err := os.MkdirAll(filepath.Dir(linked), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Link(own, linked); err != nil {
+		t.Fatal(err)
+	}
+	if err := NewLeaseManager(filepath.Dir(lease)).ScrubCredentials(lease); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := os.ReadFile(own); err != nil || string(got) != "own login" {
+		t.Errorf("the borrower's login is now %q, %v", got, err)
+	}
+	if _, err := os.Lstat(linked); !os.IsNotExist(err) {
+		t.Errorf("the lease still has the file: %v", err)
+	}
+}

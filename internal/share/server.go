@@ -331,7 +331,7 @@ func (s *Server) handlePing(w http.ResponseWriter, r *http.Request) {
 		if enabled {
 			p.AutoApprove = autoApprove
 			p.Enabled = true
-			s.populateProfileAgents(&p)
+			s.advertise(&p)
 			profiles = append(profiles, p)
 			names = append(names, p.Name)
 		}
@@ -423,7 +423,7 @@ func (s *Server) handleListProfiles(w http.ResponseWriter, r *http.Request) {
 		if enabled {
 			p.AutoApprove = autoApprove
 			p.Enabled = true
-			s.populateProfileAgents(&p)
+			s.advertise(&p)
 			exposed = append(exposed, p)
 		}
 	}
@@ -490,7 +490,11 @@ func (s *Server) handleRequest(w http.ResponseWriter, r *http.Request) {
 	if matched.AutoApprove {
 		payload, err := s.packageCredentials(matched.Name, effectiveAgent)
 		if err != nil {
-			http.Error(w, "failed to read credentials: "+err.Error(), http.StatusInternalServerError)
+			message := "failed to read credentials: " + err.Error()
+			if len(matched.Agents) > 0 {
+				message += "; it is signed in to: " + strings.Join(matched.Agents, ", ")
+			}
+			http.Error(w, message, http.StatusInternalServerError)
 			return
 		}
 		leaseID := generateID("ls")
@@ -565,7 +569,7 @@ func (s *Server) handleRequest(w http.ResponseWriter, r *http.Request) {
 
 	// Manual approval pending
 	reqID := generateID("req")
-	expiresAt := time.Now().Add(30 * time.Minute)
+	expiresAt := time.Now().Add(RequestLifetime)
 	s.pendingMu.Lock()
 	pr := &pendingRequest{
 		info: PendingRequestInfo{
@@ -1389,7 +1393,7 @@ func (s *Server) DenyRequest(reqID string) error {
 }
 
 func (s *Server) packageCredentials(profileName, agent string) (*SharePayload, error) {
-	return PackageProfileCredentials(s.profilesDir, profileName, agent)
+	return PackageSharedProfile(s.store, s.profilesDir, profileName, agent)
 }
 
 // GenerateID produces a unique prefixed identifier with 128-bit cryptographic random bytes.

@@ -1,6 +1,7 @@
 package share
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -137,9 +138,9 @@ func (c *Client) CancelLeaseRequest(ctx context.Context, peerIP, requestID strin
 	return nil
 }
 
-// ReleaseLease tells the lender that a lease was given back.
-func (c *Client) ReleaseLease(ctx context.Context, peerIP, leaseID string) error {
-	data, err := json.Marshal(map[string]string{"lease_id": leaseID, "borrower_id": localNodeName()})
+// ReleaseLease tells the lender that a lease was given back. borrowerID is the name it was borrowed under.
+func (c *Client) ReleaseLease(ctx context.Context, peerIP, leaseID, borrowerID string) error {
+	data, err := json.Marshal(map[string]string{"lease_id": leaseID, "borrower_id": cmp.Or(borrowerID, localNodeName())})
 	if err != nil {
 		return err
 	}

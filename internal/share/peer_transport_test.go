@@ -493,13 +493,49 @@ func TestClient_ReleaseLease(t *testing.T) {
 	for status, want := range map[int]error{http.StatusOK: nil, http.StatusServiceUnavailable: errUnavailable} {
 		addr, _ := startTLSPeer(t, certificateFor(t, pub, priv), func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(status) })
 		c, _ := clientTo(pinned(pub), addr)
-		if err := c.ReleaseLease(t.Context(), remoteIP, "ls_1"); !errors.Is(err, want) {
+		if err := c.ReleaseLease(t.Context(), remoteIP, "ls_1", "bob"); !errors.Is(err, want) {
 			t.Errorf("%d: error = %v, want %v", status, err, want)
 		}
 	}
 	addr, _ := startTLSPeer(t, certificateFor(t, pub, priv), func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusForbidden) })
 	c, _ := clientTo(pinned(pub), addr)
-	if err := c.ReleaseLease(t.Context(), remoteIP, "ls_1"); err == nil || errors.Is(err, errUnavailable) {
+	if err := c.ReleaseLease(t.Context(), remoteIP, "ls_1", "bob"); err == nil || errors.Is(err, errUnavailable) {
 		t.Errorf("a refusal: error = %v", err)
 	}
 }
+
+// Plain HTTP is for this machine alone, and a saved peer is never this machine by its name only.
+func TestClient_PlainHTTPStaysOnThisMachine(t *testing.T) {
+	var asked atomic.Int32
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		asked.Add(1)
+		_, _ = w.Write([]byte(`{"active":true}`))
+	}))
+	t.Cleanup(ts.Close)
+	addr := ts.Listener.Addr().String()
+
+	keyless := fixedPeers{{ID: "alice", HostName: "alice", VPNIP: "127.0.0.1"}}
+	if _, err := NewClient(4319, keyless).CheckLeaseStatus(t.Context(), addr, "ls_1"); !errors.Is(err, ErrPeerNotPinned) {
+		t.Errorf("a saved peer without a key: error = %v", err)
+	}
+	c, _ := clientTo(nil, addr)
+	inner := c.dialContext
+	c.dialContext = func(ctx context.Context, network, address string) (net.Conn, error) {
+		conn, err := inner(ctx, network, address)
+		return awayConn{conn}, err
+	}
+	if _, err := c.CheckLeaseStatus(t.Context(), "localhost", "ls_1"); err == nil || !strings.Contains(err.Error(), "does not lead to this machine") {
+		t.Errorf("localhost that leads elsewhere: error = %v", err)
+	}
+	if got := asked.Load(); got != 0 {
+		t.Errorf("%d requests left in the clear", got)
+	}
+	if _, err := NewClient(4319, nil).CheckLeaseStatus(t.Context(), addr, "ls_1"); err != nil || asked.Load() != 1 {
+		t.Errorf("this machine: %v after %d requests", err, asked.Load())
+	}
+}
+
+// awayConn is a connection that ends on another machine.
+type awayConn struct{ net.Conn }
+
+func (awayConn) RemoteAddr() net.Addr { return &net.TCPAddr{IP: net.ParseIP(remoteIP), Port: 4319} }

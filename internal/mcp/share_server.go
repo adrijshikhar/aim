@@ -442,7 +442,6 @@ func (s *ShareMCPServer) callRequestLease(ctx context.Context, id any, rawArgs j
 	client := s.getClient()
 	aimDir := s.getAimDir()
 	peers := share.PeersIn(aimDir)
-	lender, _ := meta.Lender(peers)
 
 	agentName := meta.Agent
 	if agentName == "" && len(meta.Agents) > 0 {
@@ -452,7 +451,7 @@ func (s *ShareMCPServer) callRequestLease(ctx context.Context, id any, rawArgs j
 		agentName = "all"
 	}
 
-	resp, targetHost, err := share.AskPeer(ctx, peers, lender, 10*time.Second, func(ctx context.Context, address string) (*share.LeaseResponse, error) {
+	resp, targetHost, err := share.AskLender(ctx, peers, &meta, 10*time.Second, func(ctx context.Context, address string) (*share.LeaseResponse, error) {
 		return client.RequestLease(ctx, address, meta.SourceProfile, agentName, hours)
 	})
 	if err != nil {

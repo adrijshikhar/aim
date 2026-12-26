@@ -38,8 +38,12 @@ type payloadRule struct {
 	signsIn func(data []byte) bool
 	// keys, when set, are the only top-level JSON keys kept; without them the file passes unchanged.
 	keys []string
+	// nested is a key among keys whose value is an object to which keys apply again.
+	nested string
 	// tail allows garbage after the JSON object, which is cut off.
 	tail bool
+	// plain allows content that is no JSON object, which passes unchanged.
+	plain bool
 	// withheld marks a file that older versions lent whole. It is neither lent nor installed now.
 	withheld bool
 }
@@ -48,6 +52,14 @@ type payloadRule struct {
 // onboarding is done, because a leased profile is not seeded from the borrower's own ~/.claude.json. Everything
 // else there belongs to the lender: MCP servers with their secrets and commands, projects, prompt history.
 var claudeConfigKeys = []string{"oauthAccount", "hasCompletedOnboarding", "lastOnboardingVersion"}
+
+// oauthTokenKeys are the fields of a Google OAuth token file that sign an agent in. A client secret is not among them.
+var oauthTokenKeys = []string{
+	"token", "auth_method", "access_token", "refresh_token", "token_type", "expiry", "expiry_date", "scope", "id_token", "id_token_email",
+}
+
+// maxLendableFile is far more than any login file, and than the Claude config of a heavy user.
+const maxLendableFile = 64 << 20
 
 // payloadRules is the closed list of files a lease payload may name. Both sides apply it: the lender so that
 // nothing but sign-in data leaves the machine, the borrower so that a hostile lender cannot plant a command.
@@ -68,16 +80,14 @@ var payloadRules = map[string]payloadRule{
 	".codex/config.toml": {agent: agentCodex, withheld: true},
 
 	// The agy adapter repairs a file with garbage at its end, so such a file is a login too.
-	".gemini/antigravity-cli/antigravity-oauth-token": {agent: agentAgy, signsIn: hasOAuthToken, tail: true, keys: []string{
-		"token", "auth_method", "access_token", "refresh_token", "token_type", "expiry", "id_token", "id_token_email",
-	}},
+	".gemini/antigravity-cli/antigravity-oauth-token": {agent: agentAgy, signsIn: hasOAuthToken, tail: true, keys: oauthTokenKeys, nested: "token"},
 	// Nothing in aim reads this file.
 	".gemini/antigravity-cli/config.json": {agent: agentAgy, withheld: true},
 	// A Google Cloud login reaches far beyond an agent's quota.
 	".config/gcloud/application_default_credentials.json": {agent: agentAgy, withheld: true},
 
 	// Not necessarily JSON: the adapter takes any content for a login.
-	".gemini/gemini-oauth-token": {agent: agentGemini, signsIn: hasGeminiLogin},
+	".gemini/gemini-oauth-token": {agent: agentGemini, signsIn: hasGeminiLogin, plain: true, keys: oauthTokenKeys, nested: "token"},
 	// Nothing in aim reads this file.
 	".gemini/oauth.json": {agent: agentGemini, withheld: true},
 }
@@ -93,7 +103,7 @@ func sanitizePayloadFile(rel string, data []byte) ([]byte, error) {
 		return nil, nil
 	}
 	out := data
-	if len(rule.keys) > 0 {
+	if len(rule.keys) > 0 && (!rule.plain || startsObject(data)) {
 		kept, err := keepKeys(data, rule)
 		if err != nil {
 			// The parser's own message is left out because it quotes the file.
@@ -121,20 +131,45 @@ func keepKeys(data []byte, rule payloadRule) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	kept := make(map[string]json.RawMessage, len(rule.keys))
-	for _, key := range rule.keys {
-		if value, ok := all[key]; ok {
-			kept[key] = value
+	kept := pickKeys(all, rule.keys)
+	if value, ok := kept[rule.nested]; ok {
+		var inner map[string]json.RawMessage
+		if json.Unmarshal(value, &inner) != nil || inner == nil {
+			delete(kept, rule.nested)
+		} else if kept[rule.nested], err = json.Marshal(pickKeys(inner, rule.keys)); err != nil {
+			return nil, err
 		}
 	}
-	// Codex can keep an API key next to a ChatGPT login. It is lent only where it is the login.
-	if mode := jsonString(kept["auth_mode"]); rule.agent == agentCodex && mode != "" && mode != "apikey" {
-		delete(kept, codexAPIKey)
+	if rule.agent == agentCodex {
+		keepOneCodexLogin(kept)
 	}
 	if len(kept) == 0 {
 		return nil, nil
 	}
 	return json.Marshal(kept)
+}
+
+func pickKeys(all map[string]json.RawMessage, keys []string) map[string]json.RawMessage {
+	kept := make(map[string]json.RawMessage, len(keys))
+	for _, key := range keys {
+		if value, ok := all[key]; ok {
+			kept[key] = value
+		}
+	}
+	return kept
+}
+
+// keepOneCodexLogin drops the login that Codex does not use: its file can hold an API key and a ChatGPT login side by
+// side. Codex goes by auth_mode, and without one an API key wins.
+func keepOneCodexLogin(auth map[string]json.RawMessage) {
+	mode := jsonString(auth["auth_mode"])
+	switch {
+	case mode == "apikey", mode == "" && jsonString(auth[codexAPIKey]) != "":
+		delete(auth, "tokens")
+		delete(auth, "last_refresh")
+	case mode != "":
+		delete(auth, codexAPIKey)
+	}
 }
 
 // hasCodexLogin reports whether a Codex auth.json holds ChatGPT tokens or an API key.
@@ -156,9 +191,10 @@ func hasOAuthToken(data []byte) bool {
 }
 
 func hasGeminiLogin(data []byte) bool {
-	trimmed := bytes.TrimSpace(data)
-	return len(trimmed) > 0 && (trimmed[0] != '{' || hasOAuthToken(trimmed))
+	return len(bytes.TrimSpace(data)) > 0 && (!startsObject(data) || hasOAuthToken(data))
 }
+
+func startsObject(data []byte) bool { return bytes.HasPrefix(bytes.TrimSpace(data), []byte("{")) }
 
 func holdsToken(m map[string]json.RawMessage) bool {
 	return jsonString(m["access_token"]) != "" || jsonString(m["refresh_token"]) != ""
@@ -174,20 +210,13 @@ func jsonString(raw json.RawMessage) string {
 }
 
 // readLendableFile reads the lendable part of one profile file; a missing file yields nothing. A link that leads out
-// of the profile is an error: what is behind it, such as the user's own login, was not shared.
+// of the profile, or a profile that is itself a link, is an error: what is behind it, such as the user's own login,
+// was not shared.
 func readLendableFile(profDir, rel string) ([]byte, error) {
 	if payloadRules[rel].withheld {
 		return nil, nil
 	}
-	root, err := os.OpenRoot(profDir)
-	if errors.Is(err, os.ErrNotExist) {
-		return nil, nil
-	}
-	if err != nil {
-		return nil, err
-	}
-	defer func() { _ = root.Close() }()
-	data, err := root.ReadFile(filepath.FromSlash(rel))
+	data, err := readProfileFile(profDir, filepath.FromSlash(rel))
 	if errors.Is(err, os.ErrNotExist) {
 		return nil, nil
 	}
@@ -197,9 +226,59 @@ func readLendableFile(profDir, rel string) ([]byte, error) {
 	return sanitizePayloadFile(rel, data)
 }
 
+func readProfileFile(profDir, name string) ([]byte, error) {
+	root, err := openRealRoot(profDir)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = root.Close() }()
+	info, err := root.Stat(name)
+	if err != nil {
+		return nil, err
+	}
+	// Every ping reads these files. A pipe would block it, and a huge file would fill the memory.
+	if !info.Mode().IsRegular() || info.Size() > maxLendableFile {
+		return nil, errors.New("it is no regular file, or too large for a login")
+	}
+	return root.ReadFile(name)
+}
+
 // PackageProfileCredentials collects what a borrower needs to sign in as the profile: for one agent, or for
 // every agent the profile is signed in to when agent is empty or "all".
 func PackageProfileCredentials(profilesDir, profileName, agent string) (*SharePayload, error) {
+	if agent == "" || agent == "all" {
+		return packageAgents(profilesDir, profileName, lendableAgents)
+	}
+	return packageAgents(profilesDir, profileName, []string{agent})
+}
+
+// PackageSharedProfile is PackageProfileCredentials within the limits of what the user shared: a profile that is
+// shared for certain agents lends no other login, and no agent at all is no request for every login.
+func PackageSharedProfile(store *ShareStore, profilesDir, profileName, agent string) (*SharePayload, error) {
+	if agent == "" {
+		return nil, fmt.Errorf("profile %q is not signed in to an agent it is shared for", profileName)
+	}
+	var sharedFor []string
+	if store != nil {
+		for _, p := range store.GetAllSharedProfiles() {
+			if p.Name == profileName {
+				sharedFor = p.Agents
+			}
+		}
+	}
+	switch {
+	case len(sharedFor) == 0:
+		return PackageProfileCredentials(profilesDir, profileName, agent)
+	case agent == "all":
+		return packageAgents(profilesDir, profileName, sharedFor)
+	case slices.Contains(sharedFor, agent):
+		return packageAgents(profilesDir, profileName, []string{agent})
+	default:
+		return nil, fmt.Errorf("profile %q is not shared for %s", profileName, agent)
+	}
+}
+
+func packageAgents(profilesDir, profileName string, agents []string) (*SharePayload, error) {
 	cleanProfilesRoot := filepath.Clean(profilesDir)
 	profDir := filepath.Clean(filepath.Join(profilesDir, profileName))
 	if !strings.HasPrefix(profDir, cleanProfilesRoot+string(filepath.Separator)) {
@@ -207,13 +286,11 @@ func PackageProfileCredentials(profilesDir, profileName, agent string) (*SharePa
 	}
 
 	files := make(map[string]string)
-	for _, candidate := range lendableAgents {
-		if agent == "" || agent == "all" || agent == candidate {
-			packageAgentFiles(profDir, candidate, files)
-		}
+	for _, agent := range agents {
+		packageAgentFiles(profDir, agent, files)
 	}
 	if len(files) == 0 {
-		return nil, fmt.Errorf("no credentials found for profile %q (agent %s)", profileName, agent)
+		return nil, fmt.Errorf("no credentials found for profile %q (agent %s)", profileName, strings.Join(agents, ", "))
 	}
 	return &SharePayload{Files: files}, nil
 }
@@ -296,7 +373,7 @@ func leasedAgents(resp *LeaseResponse, kept map[string]string) []string {
 
 	agents := make([]string, 0, len(lendableAgents))
 	for _, agent := range slices.Concat([]string{resp.Agent}, resp.Agents, signedIn) {
-		if agent != "" && !unusable[agent] && !slices.Contains(agents, agent) {
+		if agent != "" && agent != "all" && !unusable[agent] && !slices.Contains(agents, agent) {
 			agents = append(agents, agent)
 		}
 	}
@@ -304,7 +381,7 @@ func leasedAgents(resp *LeaseResponse, kept map[string]string) []string {
 }
 
 // populateProfileAgents fills in which agents a shared profile offers: those it is signed in to, the configured one
-// first. That one is replaced when it has no login, so that a borrower who names no agent gets one that works. It
+// first. A configured agent stays even without a login: the user chose it, so no other login goes out in its place. It
 // looks only at files, because it runs for every ping and must not start a Keychain lookup on a peer's behalf.
 func (s *Server) populateProfileAgents(p *SharedProfileConfig) {
 	if s.profilesDir == "" {
@@ -322,8 +399,16 @@ func (s *Server) populateProfileAgents(p *SharedProfileConfig) {
 		}
 	}
 	p.Agents = agents
-	if len(agents) > 0 && p.Agent != "all" {
+	if len(agents) > 0 && p.Agent == "" {
 		p.Agent = agents[0]
+	}
+}
+
+// advertise is populateProfileAgents for telling peers: it does not name a configured agent that has no login.
+func (s *Server) advertise(p *SharedProfileConfig) {
+	s.populateProfileAgents(p)
+	if s.profilesDir != "" && p.Agent != "all" && !slices.Contains(p.Agents, p.Agent) {
+		p.Agent = ""
 	}
 }
 
