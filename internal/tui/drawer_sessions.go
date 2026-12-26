@@ -843,7 +843,10 @@ func (m Model) updateSessionsDrawer(msg tea.KeyMsg) (Model, tea.Cmd) {
 	m.sessionsDrawer.height = m.height
 	m.sessionsDrawer.profilesCount = len(m.filteredProfiles())
 	sub, cmd := m.sessionsDrawer.Update(msg)
-	d := sub.(SessionsDrawer)
+	d, ok := sub.(SessionsDrawer)
+	if !ok {
+		return m, cmd
+	}
 	action := d.pendingAction
 	d.pendingAction = nil
 	m.sessionsDrawer = d

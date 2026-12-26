@@ -2,10 +2,11 @@ package updater
 
 import (
 	"encoding/json"
-	"fmt"
 	"os"
 	"path/filepath"
 	"time"
+
+	"github.com/aim-cli/aim/internal/merge"
 )
 
 // CacheData records the cached update check details.
@@ -29,7 +30,7 @@ func readCache(cacheDir string) (*CacheData, error) {
 }
 
 func writeCache(cacheDir string, c CacheData) error {
-	if err := os.MkdirAll(cacheDir, 0755); err != nil {
+	if err := os.MkdirAll(cacheDir, 0o700); err != nil {
 		return err
 	}
 	data, err := json.Marshal(c)
@@ -37,9 +38,5 @@ func writeCache(cacheDir string, c CacheData) error {
 		return err
 	}
 	cachePath := filepath.Join(cacheDir, "update_check.json")
-	tmpPath := fmt.Sprintf("%s.%d.tmp", cachePath, os.Getpid())
-	if err := os.WriteFile(tmpPath, data, 0644); err != nil {
-		return err
-	}
-	return os.Rename(tmpPath, cachePath)
+	return merge.AtomicWrite(cachePath, data, 0o600)
 }

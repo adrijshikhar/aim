@@ -1020,3 +1020,138 @@ VALUES
 		}
 	}
 }
+
+func TestProvider_Hydrate_FileAndDirPermissions(t *testing.T) {
+	sqliteBin, err := exec.LookPath("sqlite3")
+	if err != nil {
+		t.Skip("sqlite3 binary not available in PATH")
+	}
+
+	srcDir := t.TempDir()
+	srcCodexDir := filepath.Join(srcDir, ".codex")
+	srcSessionsDir := filepath.Join(srcCodexDir, "sessions", "2026", "12", "26")
+	srcShellDir := filepath.Join(srcCodexDir, "shell_snapshots")
+	if err := os.MkdirAll(srcSessionsDir, 0o700); err != nil {
+		t.Fatalf("mkdir srcSessionsDir: %v", err)
+	}
+	if err := os.MkdirAll(srcShellDir, 0o700); err != nil {
+		t.Fatalf("mkdir srcShellDir: %v", err)
+	}
+
+	parentID := "01a0c7e1-e34c-7ca2-be3f-df5db5e94752"
+	childID := "01a0ce1e-af6b-76d1-a39c-84394870f6f3"
+
+	parentRollout := filepath.Join(srcSessionsDir, fmt.Sprintf("rollout-%s.jsonl", parentID))
+	if err := os.WriteFile(parentRollout, []byte(fmt.Sprintf(`{"type":"session_meta","payload":{"id":%q}}`+"\n", parentID)), 0o600); err != nil {
+		t.Fatalf("write parent rollout: %v", err)
+	}
+	childRollout := filepath.Join(srcSessionsDir, fmt.Sprintf("rollout-%s.jsonl", childID))
+	if err := os.WriteFile(childRollout, []byte(fmt.Sprintf(`{"type":"session_meta","payload":{"id":%q}}`+"\n", childID)), 0o600); err != nil {
+		t.Fatalf("write child rollout: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(srcShellDir, "snap-1.json"), []byte(`{"env":"ok"}`), 0o600); err != nil {
+		t.Fatalf("write shell snapshot: %v", err)
+	}
+
+	stateDB := filepath.Join(srcCodexDir, "state_5.sqlite")
+	stateSchema := fmt.Sprintf(`
+CREATE TABLE threads (
+	id TEXT PRIMARY KEY,
+	rollout_path TEXT NOT NULL,
+	created_at INTEGER NOT NULL,
+	updated_at INTEGER NOT NULL,
+	source TEXT NOT NULL,
+	model_provider TEXT NOT NULL,
+	cwd TEXT NOT NULL,
+	title TEXT NOT NULL,
+	sandbox_policy TEXT NOT NULL,
+	approval_mode TEXT NOT NULL
+);
+INSERT INTO threads VALUES
+('%s', '%s', 1700000000, 1700000000, 'cli', 'openai', '/workspace', 'Parent', 'workspace-write', 'ask'),
+('%s', '%s', 1700000001, 1700000001, 'cli', 'openai', '/workspace', 'Child', 'workspace-write', 'ask');
+CREATE TABLE thread_spawn_edges (
+	parent_thread_id TEXT NOT NULL,
+	child_thread_id TEXT NOT NULL PRIMARY KEY,
+	status TEXT NOT NULL
+);
+INSERT INTO thread_spawn_edges VALUES ('%s', '%s', 'open');
+`, parentID, parentRollout, childID, childRollout, parentID, childID)
+	//nolint:gosec // G204: invoking resolved test sqlite3 binary on isolated TempDir fixture.
+	if err := exec.CommandContext(context.Background(), sqliteBin, stateDB, stateSchema).Run(); err != nil {
+		t.Fatalf("seed state_5.sqlite: %v", err)
+	}
+
+	historyDB := filepath.Join(srcCodexDir, "thread_history_1.sqlite")
+	historySchema := fmt.Sprintf(`
+CREATE TABLE thread_turns (
+	thread_id TEXT NOT NULL,
+	turn_id TEXT NOT NULL,
+	rollout_ordinal INTEGER NOT NULL,
+	status TEXT NOT NULL,
+	PRIMARY KEY (thread_id, turn_id)
+);
+INSERT INTO thread_turns VALUES ('%s', 'turn-1', 1, 'completed');
+`, parentID)
+	//nolint:gosec // G204: invoking resolved test sqlite3 binary on isolated TempDir fixture.
+	if err := exec.CommandContext(context.Background(), sqliteBin, historyDB, historySchema).Run(); err != nil {
+		t.Fatalf("seed thread_history_1.sqlite: %v", err)
+	}
+
+	p := codex.NewProvider()
+	ctx := context.Background()
+
+	for _, fork := range []bool{false, true} {
+		targetDir := t.TempDir()
+		srcSession := session.NewSession(parentID, "Parent", "codex", "mockprofile", false, time.Now())
+		srcSession.StoragePath = parentRollout
+
+		hydratedID, err := p.Hydrate(ctx, &srcSession, targetDir, fork)
+		if err != nil {
+			t.Fatalf("Hydrate(fork=%v) failed: %v", fork, err)
+		}
+
+		targetCodexDir := filepath.Join(targetDir, ".codex")
+		expectedRollout := filepath.Join(targetCodexDir, "sessions", "2026", "12", "26", fmt.Sprintf("rollout-%s.jsonl", hydratedID))
+		expectedIndex := filepath.Join(targetCodexDir, "session_index.jsonl")
+		expectedSnap := filepath.Join(targetCodexDir, "shell_snapshots", "snap-1.json")
+		for _, expectedPath := range []string{expectedRollout, expectedIndex, expectedSnap} {
+			if _, statErr := os.Stat(expectedPath); statErr != nil {
+				t.Fatalf("Hydrate(fork=%v) missing expected file %s: %v", fork, expectedPath, statErr)
+			}
+		}
+
+		walkErr := filepath.Walk(targetCodexDir, func(path string, info os.FileInfo, err error) error {
+			if err != nil {
+				return err
+			}
+			perm := info.Mode().Perm()
+			if info.IsDir() {
+				if perm != 0o700 {
+					t.Errorf("Hydrate(fork=%v) dir %s has mode %04o, want 0700", fork, path, perm)
+				}
+			} else if perm != 0o600 {
+				t.Errorf("Hydrate(fork=%v) file %s has mode %04o, want 0600", fork, path, perm)
+			}
+			return nil
+		})
+		if walkErr != nil {
+			t.Fatalf("walk targetCodexDir (fork=%v): %v", fork, walkErr)
+		}
+	}
+}
+
+func TestProvider_ResolveCwdAndSummary_InvalidSessionID(t *testing.T) {
+	p := codex.NewProvider()
+	ctx := context.Background()
+
+	for _, badID := range []string{"", "'; DROP TABLE threads; --", "../escape", "id with spaces"} {
+		sess := &session.Session{ID: badID}
+		if _, err := p.ResolveCwd(ctx, sess); err == nil {
+			t.Errorf("ResolveCwd(%q) expected error, got nil", badID)
+		}
+		if _, err := p.ResolveSummary(ctx, sess); err == nil {
+			t.Errorf("ResolveSummary(%q) expected error, got nil", badID)
+		}
+	}
+}

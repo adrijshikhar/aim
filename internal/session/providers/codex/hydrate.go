@@ -2,12 +2,12 @@ package codex
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
-	"strconv"
 	"strings"
 	"time"
 
@@ -20,6 +20,9 @@ import (
 func (p *Provider) ResolveCwd(ctx context.Context, s *session.Session) (string, error) {
 	if s == nil {
 		return "", nil
+	}
+	if !isValidSessionID(s.ID) {
+		return "", fmt.Errorf("invalid session ID %q", s.ID)
 	}
 	if s.Cwd != "" {
 		return s.Cwd, nil
@@ -40,12 +43,18 @@ func (p *Provider) ResolveCwd(ctx context.Context, s *session.Session) (string, 
 	}
 	dbPath := filepath.Join(cDir, "state_5.sqlite")
 
-	if p.sqliteBin != "" {
-		query := fmt.Sprintf("SELECT cwd FROM threads WHERE id = '%s' LIMIT 1;\n", escapeSQL(s.ID))
-		if out, err := session.RunBoundedSQLiteWithBin(ctx, p.sqliteBin, dbPath, query); err == nil {
-			cwd := strings.TrimSpace(string(out))
-			if cwd != "" {
-				return cwd, nil
+	if hasNonEmptyCodexDB(dbPath) {
+		db, err := session.OpenReadOnlySQLite(ctx, dbPath)
+		if err != nil {
+			logger.Debug("[session/codex] ResolveCwd open sqlite %s: %v", dbPath, err)
+			return "", nil
+		}
+		defer func() { _ = db.Close() }()
+
+		var cwd sql.NullString
+		if err := db.QueryRowContext(ctx, "SELECT cwd FROM threads WHERE id = ? LIMIT 1", s.ID).Scan(&cwd); err == nil {
+			if trimmed := strings.TrimSpace(cwd.String); trimmed != "" {
+				return trimmed, nil
 			}
 		}
 	}
@@ -56,6 +65,9 @@ func (p *Provider) ResolveCwd(ctx context.Context, s *session.Session) (string, 
 func (p *Provider) ResolveSummary(ctx context.Context, s *session.Session) (session.SessionSummary, error) {
 	if s == nil {
 		return session.SessionSummary{}, nil
+	}
+	if !isValidSessionID(s.ID) {
+		return session.SessionSummary{}, fmt.Errorf("invalid session ID %q", s.ID)
 	}
 
 	cDir := ""
@@ -81,29 +93,35 @@ func (p *Provider) ResolveSummary(ctx context.Context, s *session.Session) (sess
 	progress := s.Progress
 	recent := s.Recent
 
-	if p.sqliteBin != "" && historyDB != "" {
-		if fi, err := os.Stat(historyDB); err == nil && fi.Size() > 0 {
+	if (progress == "" || recent == "") && hasNonEmptyCodexDB(historyDB) {
+		db, err := session.OpenReadOnlySQLite(ctx, historyDB)
+		if err != nil {
+			logger.Debug("[session/codex] ResolveSummary open sqlite %s: %v", historyDB, err)
+		} else {
+			defer func() { _ = db.Close() }()
+
 			// Query turns count if not already populated
 			if progress == "" {
-				turnQuery := fmt.Sprintf("SELECT COUNT(*) FROM thread_turns WHERE thread_id = '%s';\n", escapeSQL(s.ID))
-				if out, err := session.RunBoundedSQLiteWithBin(ctx, p.sqliteBin, historyDB, turnQuery); err == nil {
-					cntStr := strings.TrimSpace(string(out))
-					if cnt, err := strconv.Atoi(cntStr); err == nil && cnt > 0 {
-						progress = fmt.Sprintf("%d turns", cnt)
-					}
+				var cnt int
+				if err := db.QueryRowContext(ctx, "SELECT COUNT(*) FROM thread_turns WHERE thread_id = ?", s.ID).Scan(&cnt); err == nil && cnt > 0 {
+					progress = fmt.Sprintf("%d turns", cnt)
 				}
 			}
 
 			// Query latest user message
 			if recent == "" {
-				itemQuery := fmt.Sprintf("SELECT item_json FROM thread_items WHERE thread_id = '%s' AND item_type = 'userMessage' ORDER BY rollout_ordinal DESC LIMIT 1;\n", escapeSQL(s.ID))
-				if out, err := session.RunBoundedSQLiteWithBin(ctx, p.sqliteBin, historyDB, itemQuery); err == nil && len(out) > 0 {
+				var itemJSON sql.NullString
+				if err := db.QueryRowContext(
+					ctx,
+					"SELECT item_json FROM thread_items WHERE thread_id = ? AND item_type = 'userMessage' ORDER BY rollout_ordinal DESC LIMIT 1",
+					s.ID,
+				).Scan(&itemJSON); err == nil && itemJSON.String != "" {
 					var item struct {
 						Content []struct {
 							Text string `json:"text"`
 						} `json:"content"`
 					}
-					if err := json.Unmarshal(out, &item); err == nil && len(item.Content) > 0 {
+					if err := json.Unmarshal([]byte(itemJSON.String), &item); err == nil && len(item.Content) > 0 {
 						recent = session.CleanPromptText(item.Content[0].Text)
 					}
 				}
@@ -147,7 +165,7 @@ func (p *Provider) Hydrate(ctx context.Context, srcSession *session.Session, des
 	}
 
 	targetSessionsDir := filepath.Join(targetCodexDir, "sessions")
-	if err := os.MkdirAll(targetSessionsDir, 0755); err != nil {
+	if err := os.MkdirAll(targetSessionsDir, 0700); err != nil {
 		return "", fmt.Errorf("failed to create target sessions directory %s: %w", targetSessionsDir, err)
 	}
 
@@ -256,7 +274,7 @@ func (p *Provider) hydrateAncestorSessions(ctx context.Context, srcCodexDir, tar
 
 	for {
 		parentID := extractParentThreadID(currentRollout)
-		if parentID == "" {
+		if parentID == "" || !isValidSessionID(parentID) {
 			break
 		}
 		parentRollout := p.findBaseRolloutPath(ctx, srcCodexDir, parentID, currentRollout)
@@ -307,24 +325,59 @@ func (p *Provider) hydrateAncestorSessions(ctx context.Context, srcCodexDir, tar
 }
 
 func (p *Provider) hydrateChildSubagentSessions(ctx context.Context, srcCodexDir, targetCodexDir, targetSessionsDir, parentID string) error {
+	if !isValidSessionID(parentID) {
+		return fmt.Errorf("invalid parent session ID %q", parentID)
+	}
 	if p.sqliteBin == "" {
 		return nil
 	}
 	srcDB := filepath.Join(srcCodexDir, "state_5.sqlite")
 	targetDB := filepath.Join(targetCodexDir, "state_5.sqlite")
-	if _, err := os.Stat(srcDB); err != nil {
+	if !hasNonEmptyCodexDB(srcDB) {
 		return nil
 	}
 
-	query := fmt.Sprintf("SELECT child_thread_id, COALESCE(status, '') FROM thread_spawn_edges WHERE parent_thread_id = '%s';\n", escapeSQL(parentID))
-	cmd := exec.CommandContext(ctx, p.sqliteBin, "-list", "-separator", "|", srcDB)
-	cmd.Stdin = strings.NewReader(query)
-	out, err := cmd.Output()
+	type spawnEdge struct {
+		childID string
+		status  string
+	}
+
+	db, err := session.OpenReadOnlySQLite(ctx, srcDB)
 	if err != nil {
+		logger.Debug("[session/codex] hydrateChildSubagentSessions open sqlite %s: %v", srcDB, err)
+		return nil
+	}
+	rows, err := db.QueryContext(ctx, "SELECT child_thread_id, COALESCE(status, '') FROM thread_spawn_edges WHERE parent_thread_id = ?", parentID)
+	if err != nil {
+		_ = db.Close()
+		return nil
+	}
+	var edges []spawnEdge
+	for rows.Next() {
+		var childID, status sql.NullString
+		if scanErr := rows.Scan(&childID, &status); scanErr != nil {
+			logger.Debug("[session/codex] hydrateChildSubagentSessions scan edge: %v", scanErr)
+			continue
+		}
+		cid := strings.TrimSpace(childID.String)
+		if cid == "" || !isValidSessionID(cid) {
+			continue
+		}
+		edges = append(edges, spawnEdge{
+			childID: cid,
+			status:  strings.TrimSpace(status.String),
+		})
+	}
+	if rowsErr := rows.Err(); rowsErr != nil {
+		logger.Debug("[session/codex] hydrateChildSubagentSessions rows error: %v", rowsErr)
+	}
+	_ = rows.Close()
+	_ = db.Close()
+
+	if len(edges) == 0 {
 		return nil
 	}
 
-	lines := strings.Split(strings.TrimSpace(string(out)), "\n")
 	srcSessionsDir := filepath.Join(srcCodexDir, "sessions")
 	srcHistoryDB := filepath.Join(srcCodexDir, "thread_history_1.sqlite")
 	targetHistoryDB := filepath.Join(targetCodexDir, "thread_history_1.sqlite")
@@ -332,27 +385,12 @@ func (p *Provider) hydrateChildSubagentSessions(ctx context.Context, srcCodexDir
 	createEdgeTable := "CREATE TABLE IF NOT EXISTS thread_spawn_edges (parent_thread_id TEXT NOT NULL, child_thread_id TEXT NOT NULL PRIMARY KEY, status TEXT NOT NULL);\n"
 	createCmd := exec.CommandContext(ctx, p.sqliteBin, targetDB)
 	createCmd.Stdin = strings.NewReader(createEdgeTable)
-	_ = createCmd.Run()
+	if out, err := createCmd.CombinedOutput(); err != nil {
+		logger.Debug("[session/codex] failed to create thread_spawn_edges table in %s: %s: %v", targetDB, string(out), err)
+	}
 
-	for _, line := range lines {
-		line = strings.TrimSpace(line)
-		if line == "" {
-			continue
-		}
-		parts := strings.Split(line, "|")
-		if len(parts) == 0 {
-			continue
-		}
-		childID := strings.TrimSpace(parts[0])
-		if childID == "" {
-			continue
-		}
-		childStatus := ""
-		if len(parts) > 1 {
-			childStatus = strings.TrimSpace(parts[1])
-		}
-
-		childRollout := p.findRolloutPath(ctx, srcCodexDir, childID)
+	for _, edge := range edges {
+		childRollout := p.findRolloutPath(ctx, srcCodexDir, edge.childID)
 		var destChildRollout string
 		if childRollout != "" {
 			var destChildRel string
@@ -363,22 +401,32 @@ func (p *Provider) hydrateChildSubagentSessions(ctx context.Context, srcCodexDir
 				destChildRel = filepath.Base(childRollout)
 			}
 			destChildRollout = filepath.Join(targetSessionsDir, destChildRel)
-			_ = os.MkdirAll(filepath.Dir(destChildRollout), 0755)
-			_ = copyFile(childRollout, destChildRollout)
+			if err := os.MkdirAll(filepath.Dir(destChildRollout), 0700); err != nil {
+				logger.Debug("[session/codex] failed to create child rollout directory for %s: %v", destChildRollout, err)
+			} else if err := copyFile(childRollout, destChildRollout); err != nil {
+				logger.Debug("[session/codex] failed to copy child rollout %s to %s: %v", childRollout, destChildRollout, err)
+			}
 		}
 
-		_ = p.copyThreadInStateDB(ctx, srcDB, targetDB, childID, childID, destChildRollout)
+		if err := p.copyThreadInStateDB(ctx, srcDB, targetDB, edge.childID, edge.childID, destChildRollout); err != nil {
+			logger.Debug("[session/codex] failed to copy child thread %s to %s: %v", edge.childID, targetDB, err)
+		}
 		if _, err := os.Stat(srcHistoryDB); err == nil {
-			_ = p.copyThreadHistoryDB(ctx, srcHistoryDB, targetHistoryDB, childID, childID, destChildRollout)
+			if err := p.copyThreadHistoryDB(ctx, srcHistoryDB, targetHistoryDB, edge.childID, edge.childID, destChildRollout); err != nil {
+				logger.Debug("[session/codex] failed to copy child thread history %s to %s: %v", edge.childID, targetHistoryDB, err)
+			}
 		}
 
 		// Insert edge into target thread_spawn_edges
 		insertEdge := fmt.Sprintf("INSERT OR REPLACE INTO thread_spawn_edges (parent_thread_id, child_thread_id, status) VALUES ('%s', '%s', '%s');\n",
-			escapeSQL(parentID), escapeSQL(childID), escapeSQL(childStatus))
+			escapeSQL(parentID), escapeSQL(edge.childID), escapeSQL(edge.status))
 		edgeCmd := exec.CommandContext(ctx, p.sqliteBin, targetDB)
 		edgeCmd.Stdin = strings.NewReader(insertEdge)
-		_ = edgeCmd.Run()
+		if out, err := edgeCmd.CombinedOutput(); err != nil {
+			logger.Debug("[session/codex] failed to insert thread_spawn_edge (%s -> %s) into %s: %s: %v", parentID, edge.childID, targetDB, string(out), err)
+		}
 	}
+	ensurePrivateFileMode(targetDB)
 	return nil
 }
 
@@ -388,7 +436,7 @@ func (p *Provider) hydrateShellSnapshots(srcCodexDir, targetCodexDir string) err
 		return nil
 	}
 	targetShellDir := filepath.Join(targetCodexDir, "shell_snapshots")
-	if err := os.MkdirAll(targetShellDir, 0755); err != nil {
+	if err := os.MkdirAll(targetShellDir, 0700); err != nil {
 		return err
 	}
 	entries, err := os.ReadDir(srcShellDir)
@@ -401,7 +449,9 @@ func (p *Provider) hydrateShellSnapshots(srcCodexDir, targetCodexDir string) err
 		}
 		srcFile := filepath.Join(srcShellDir, entry.Name())
 		destFile := filepath.Join(targetShellDir, entry.Name())
-		_ = copyFile(srcFile, destFile)
+		if err := copyFile(srcFile, destFile); err != nil {
+			logger.Debug("[session/codex] failed to copy shell snapshot %s to %s: %v", srcFile, destFile, err)
+		}
 	}
 	return nil
 }
@@ -454,11 +504,14 @@ func (p *Provider) appendSessionIndex(targetCodexDir, targetID, title, targetRol
 		return fmt.Errorf("failed to marshal session index record: %w", err)
 	}
 
-	f, err := os.OpenFile(targetIndex, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0644)
+	f, err := os.OpenFile(targetIndex, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0600)
 	if err != nil {
 		return fmt.Errorf("failed to open session index file at %s: %w", targetIndex, err)
 	}
 	defer f.Close()
+	if err := f.Chmod(0600); err != nil {
+		logger.Debug("[session/codex] failed to chmod 0600 on %s: %v", targetIndex, err)
+	}
 
 	if _, err := f.Write(append(b, '\n')); err != nil {
 		return fmt.Errorf("failed to write to session index file at %s: %w", targetIndex, err)
@@ -522,4 +575,5 @@ CREATE TABLE IF NOT EXISTS threads (
 	if err := insertCmd.Run(); err != nil {
 		logger.Debug("[session/codex] failed to insert thread into %s: %v", targetDB, err)
 	}
+	ensurePrivateFileMode(targetDB)
 }

@@ -516,11 +516,15 @@ func (a *Adapter) loginWithNativeCLI(ctx context.Context, profileName, profileDi
 	runErr := cmd.Run()
 	hasNewToken := a.HasCredentials(profileDir)
 	if runErr != nil && !hasNewToken {
-		restoreTokenFile(tokenPath, prevTokenData)
+		if restoreErr := restoreTokenFile(tokenPath, prevTokenData); restoreErr != nil {
+			return errors.Join(runErr, fmt.Errorf("restore previous token: %w", restoreErr))
+		}
 		return runErr
 	}
 	if !hasNewToken && len(prevTokenData) > 0 {
-		restoreTokenFile(tokenPath, prevTokenData)
+		if restoreErr := restoreTokenFile(tokenPath, prevTokenData); restoreErr != nil {
+			return fmt.Errorf("restore previous token: %w", restoreErr)
+		}
 	}
 
 	_ = profile.ClearAgentLoggedOut(profileDir, a.Name())
@@ -547,11 +551,11 @@ func stashExistingTokenFile(tokenPath string) []byte {
 	return data
 }
 
-func restoreTokenFile(tokenPath string, data []byte) {
+func restoreTokenFile(tokenPath string, data []byte) error {
 	if len(data) == 0 {
-		return
+		return nil
 	}
-	_ = merge.AtomicWrite(tokenPath, data, 0o600)
+	return merge.AtomicWrite(tokenPath, data, 0o600)
 }
 
 func (a *Adapter) PrepareEnv(ctx context.Context, profileName, profileDir string) (agents.LaunchEnv, error) {

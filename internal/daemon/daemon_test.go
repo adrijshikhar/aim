@@ -211,10 +211,13 @@ func TestReadLastRunFromLog(t *testing.T) {
 		t.Errorf("expected empty message for nonexistent log")
 	}
 
-	// Add entry
-	_ = AppendDaemonLog(logPath, "INFO", "first run")
-	time.Sleep(10 * time.Millisecond)
-	_ = AppendDaemonLog(logPath, "INFO", "second run completed successfully")
+	// Add entries
+	if err := AppendDaemonLog(logPath, "INFO", "first run"); err != nil {
+		t.Fatalf("AppendDaemonLog failed: %v", err)
+	}
+	if err := AppendDaemonLog(logPath, "INFO", "second run completed successfully"); err != nil {
+		t.Fatalf("AppendDaemonLog failed: %v", err)
+	}
 
 	lastRun, msg = ReadLastDaemonRun(logPath)
 	if lastRun.IsZero() {
@@ -334,5 +337,31 @@ func TestReadDaemonLogs(t *testing.T) {
 	}
 	if !strings.Contains(lines[0], "xx") || !strings.Contains(lines[1], "xxx") {
 		t.Errorf("unexpected offset lines: %+v", lines)
+	}
+}
+
+func TestReadDaemonLogs_OffsetBeyondTotal(t *testing.T) {
+	tmpDir := t.TempDir()
+	logPath := filepath.Join(tmpDir, "daemon.log")
+	if err := AppendDaemonLog(logPath, "INFO", "only-one"); err != nil {
+		t.Fatal(err)
+	}
+	lines, total, err := ReadDaemonLogs(logPath, 10, 5)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if total != 1 || len(lines) != 0 {
+		t.Errorf("got lines=%v total=%d, want empty with total=1", lines, total)
+	}
+}
+
+func TestStatus_UninstalledBaseDir(t *testing.T) {
+	baseDir := t.TempDir()
+	info, err := Status(baseDir)
+	if err != nil {
+		t.Fatalf("Status failed: %v", err)
+	}
+	if info == nil || info.Label == "" {
+		t.Fatalf("expected non-nil ServiceInfo with label, got %+v", info)
 	}
 }

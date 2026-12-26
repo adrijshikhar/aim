@@ -1,15 +1,20 @@
 package catalyst
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"time"
 
+	"github.com/aim-cli/aim/internal/merge"
 	"github.com/aim-cli/aim/internal/session"
 )
+
+const gitCmdTimeout = 5 * time.Second
 
 // HandoffBrief matches the schema defined in the Catalyst handoff specification (.catalyst/handoffs/<key>.json).
 type HandoffBrief struct {
@@ -34,8 +39,12 @@ func NewBridge() *Bridge {
 func BranchToKey(branch string) string {
 	cleaned := strings.ReplaceAll(branch, "/", "-")
 	cleaned = strings.ReplaceAll(cleaned, "\\", "-")
+	for strings.Contains(cleaned, "..") {
+		cleaned = strings.ReplaceAll(cleaned, "..", "-")
+	}
+	cleaned = strings.Trim(cleaned, ".")
 	if len(cleaned) > 80 {
-		cleaned = cleaned[:80]
+		cleaned = strings.Trim(cleaned[:80], ".")
 	}
 	if cleaned == "" {
 		return "default"
@@ -50,7 +59,7 @@ func (b *Bridge) WriteHandoffBrief(repoRoot, branch string, s *session.Session) 
 	}
 
 	storeDir := filepath.Join(repoRoot, ".catalyst", "handoffs")
-	if err := os.MkdirAll(storeDir, 0755); err != nil {
+	if err := os.MkdirAll(storeDir, 0o700); err != nil {
 		return "", fmt.Errorf("failed to create handoffs directory: %w", err)
 	}
 
@@ -81,14 +90,8 @@ func (b *Bridge) WriteHandoffBrief(repoRoot, branch string, s *session.Session) 
 		return "", fmt.Errorf("failed to marshal handoff brief: %w", err)
 	}
 
-	tmpPath := targetPath + ".tmp"
-	if err := os.WriteFile(tmpPath, data, 0644); err != nil {
-		return "", fmt.Errorf("failed to write temp handoff brief: %w", err)
-	}
-
-	if err := os.Rename(tmpPath, targetPath); err != nil {
-		_ = os.Remove(tmpPath)
-		return "", fmt.Errorf("failed to commit handoff brief: %w", err)
+	if err := merge.AtomicWrite(targetPath, data, 0o600); err != nil {
+		return "", fmt.Errorf("failed to write handoff brief: %w", err)
 	}
 
 	return targetPath, nil
@@ -114,20 +117,26 @@ func (b *Bridge) ReadHandoffBrief(repoRoot, branch string) (*HandoffBrief, error
 
 // ResolveRepoAndBranch resolves the root worktree and active git branch for a directory.
 func ResolveRepoAndBranch(dir string) (repoRoot, branch string, err error) {
-	rootCmd := exec.Command("git", "-C", dir, "rev-parse", "--show-toplevel")
+	rootCtx, rootCancel := context.WithTimeout(context.Background(), gitCmdTimeout)
+	defer rootCancel()
+	rootCmd := exec.CommandContext(rootCtx, "git", "-C", dir, "rev-parse", "--show-toplevel")
 	rootOut, err := rootCmd.Output()
 	if err != nil {
 		return dir, "default", nil
 	}
 	repoRoot = strings.TrimSpace(string(rootOut))
 
-	branchCmd := exec.Command("git", "-C", dir, "branch", "--show-current")
+	branchCtx, branchCancel := context.WithTimeout(context.Background(), gitCmdTimeout)
+	defer branchCancel()
+	branchCmd := exec.CommandContext(branchCtx, "git", "-C", dir, "branch", "--show-current")
 	branchOut, err := branchCmd.Output()
 	if err == nil && len(branchOut) > 0 {
 		branch = strings.TrimSpace(string(branchOut))
 	} else {
 		// Detached HEAD or fallback
-		headCmd := exec.Command("git", "-C", dir, "rev-parse", "--short", "HEAD")
+		headCtx, headCancel := context.WithTimeout(context.Background(), gitCmdTimeout)
+		defer headCancel()
+		headCmd := exec.CommandContext(headCtx, "git", "-C", dir, "rev-parse", "--short", "HEAD")
 		if headOut, err := headCmd.Output(); err == nil {
 			branch = strings.TrimSpace(string(headOut))
 		} else {

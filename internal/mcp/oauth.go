@@ -261,7 +261,11 @@ func AuthorizeMCPOAuth(ctx context.Context, disc *OAuthDiscovery, promptFn func(
 	}
 	defer func() { _ = listener.Close() }()
 
-	port := listener.Addr().(*net.TCPAddr).Port
+	tcpAddr, ok := listener.Addr().(*net.TCPAddr)
+	if !ok {
+		return nil, fmt.Errorf("unexpected listener address type %T", listener.Addr())
+	}
+	port := tcpAddr.Port
 	redirectURI := fmt.Sprintf("http://127.0.0.1:%d/callback", port)
 
 	// 4. Construct Authorization URL

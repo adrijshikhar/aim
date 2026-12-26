@@ -11,6 +11,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/aim-cli/aim/internal/logger"
 	_ "modernc.org/sqlite"
 )
 
@@ -54,7 +55,9 @@ func NewShareDB(aimDir string) (*ShareDB, error) {
 			sdb.db = freshDB
 			if freshSchemaErr := sdb.initSchema(); freshSchemaErr == nil {
 				_ = os.Chmod(dbPath, 0600)
-				sdb.migrateLegacyAuditLogs(aimDir)
+				if migErr := sdb.migrateLegacyAuditLogs(aimDir); migErr != nil {
+					logger.Debug("[share] Failed to migrate legacy audit logs: %v", migErr)
+				}
 				return sdb, nil
 			}
 			_ = freshDB.Close()
@@ -65,7 +68,9 @@ func NewShareDB(aimDir string) (*ShareDB, error) {
 	_ = os.Chmod(dbPath, 0600)
 
 	// Migrate existing JSON audit logs if table is empty
-	sdb.migrateLegacyAuditLogs(aimDir)
+	if migErr := sdb.migrateLegacyAuditLogs(aimDir); migErr != nil {
+		logger.Debug("[share] Failed to migrate legacy audit logs: %v", migErr)
+	}
 
 	return sdb, nil
 }
@@ -150,24 +155,36 @@ func parseDBTime(s string) time.Time {
 	return time.Time{}
 }
 
-func (s *ShareDB) migrateLegacyAuditLogs(aimDir string) {
+func (s *ShareDB) migrateLegacyAuditLogs(aimDir string) error {
 	legacyFile := filepath.Join(aimDir, "share_audit.json")
 	data, err := os.ReadFile(legacyFile)
-	if err != nil || len(data) == 0 {
-		return
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return fmt.Errorf("read legacy audit file: %w", err)
+	}
+	if len(data) == 0 {
+		return nil
 	}
 
 	var legacyLogs []AuditEntry
-	if err := json.Unmarshal(data, &legacyLogs); err != nil || len(legacyLogs) == 0 {
-		return
+	if err := json.Unmarshal(data, &legacyLogs); err != nil {
+		return fmt.Errorf("unmarshal legacy audit logs: %w", err)
+	}
+	if len(legacyLogs) == 0 {
+		return nil
 	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 
 	var count int
-	if err := s.db.QueryRowContext(ctx, "SELECT COUNT(*) FROM share_audit_logs").Scan(&count); err != nil || count > 0 {
-		return
+	if err := s.db.QueryRowContext(ctx, "SELECT COUNT(*) FROM share_audit_logs").Scan(&count); err != nil {
+		return fmt.Errorf("count existing audit logs: %w", err)
+	}
+	if count > 0 {
+		return nil
 	}
 
 	s.mu.Lock()
@@ -175,7 +192,7 @@ func (s *ShareDB) migrateLegacyAuditLogs(aimDir string) {
 
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
-		return
+		return fmt.Errorf("begin legacy audit migration tx: %w", err)
 	}
 	defer func() { _ = tx.Rollback() }()
 
@@ -184,7 +201,7 @@ func (s *ShareDB) migrateLegacyAuditLogs(aimDir string) {
 		VALUES (?, ?, ?, ?, ?, ?, ?)
 	`)
 	if err != nil {
-		return
+		return fmt.Errorf("prepare legacy audit insert: %w", err)
 	}
 	defer stmt.Close()
 
@@ -192,10 +209,15 @@ func (s *ShareDB) migrateLegacyAuditLogs(aimDir string) {
 		if entry.ID == "" {
 			entry.ID = GenerateID("aud")
 		}
-		_, _ = stmt.ExecContext(ctx, entry.ID, formatDBTime(entry.Timestamp), entry.Action, entry.Actor, entry.Profile, entry.Agent, entry.Details)
+		if _, err := stmt.ExecContext(ctx, entry.ID, formatDBTime(entry.Timestamp), entry.Action, entry.Actor, entry.Profile, entry.Agent, entry.Details); err != nil {
+			return fmt.Errorf("insert legacy audit log %s: %w", entry.ID, err)
+		}
 	}
 
-	_ = tx.Commit()
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("commit legacy audit migration: %w", err)
+	}
+	return nil
 }
 
 // Close closes the database connection.

@@ -48,7 +48,11 @@ func Authenticate(ctx context.Context, cfg ProviderConfig, openBrowser bool) (*T
 	}
 	defer listener.Close()
 
-	port := listener.Addr().(*net.TCPAddr).Port
+	tcpAddr, ok := listener.Addr().(*net.TCPAddr)
+	if !ok {
+		return nil, fmt.Errorf("unexpected listener address type %T", listener.Addr())
+	}
+	port := tcpAddr.Port
 	redirectURI := fmt.Sprintf("http://127.0.0.1:%d/callback", port)
 	state, err := GenerateRandomState()
 	if err != nil {

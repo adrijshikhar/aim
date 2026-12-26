@@ -28,8 +28,11 @@ func EnsureNodeKeypair(aimDir string) (ed25519.PublicKey, ed25519.PrivateKey, er
 			return ed25519.PublicKey(pubData), ed25519.PrivateKey(keyData), nil
 		}
 		// If pub file is missing or corrupt, derive public key from private key
-		pub := ed25519.PrivateKey(keyData).Public().(ed25519.PublicKey)
-		_ = os.WriteFile(pubPath, pub, 0644)
+		pub, ok := ed25519.PrivateKey(keyData).Public().(ed25519.PublicKey)
+		if !ok {
+			return nil, nil, fmt.Errorf("unexpected ed25519 public key type")
+		}
+		_ = os.WriteFile(pubPath, pub, 0o600)
 		return pub, ed25519.PrivateKey(keyData), nil
 	}
 

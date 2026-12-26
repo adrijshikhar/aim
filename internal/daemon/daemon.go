@@ -251,6 +251,26 @@ func ReadLastDaemonRun(logPath string) (time.Time, string) {
 	return time.Time{}, ""
 }
 
+const serviceCmdTimeout = 10 * time.Second
+
+func runServiceCmd(name string, args ...string) error {
+	ctx, cancel := context.WithTimeout(context.Background(), serviceCmdTimeout)
+	defer cancel()
+	return exec.CommandContext(ctx, name, args...).Run()
+}
+
+func serviceCmdOutput(name string, args ...string) ([]byte, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), serviceCmdTimeout)
+	defer cancel()
+	return exec.CommandContext(ctx, name, args...).Output()
+}
+
+func serviceCmdCombinedOutput(name string, args ...string) ([]byte, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), serviceCmdTimeout)
+	defer cancel()
+	return exec.CommandContext(ctx, name, args...).CombinedOutput()
+}
+
 // Status inspects whether the daemon is installed and active on the host OS.
 func Status(baseDir string, homeOverride ...string) (*ServiceInfo, error) {
 	home := config.RealHomeDir()
@@ -276,7 +296,7 @@ func Status(baseDir string, homeOverride ...string) (*ServiceInfo, error) {
 		if _, err := os.Stat(plistPath); err == nil {
 			info.Installed = true
 			// Check if loaded in launchctl
-			out, err := exec.Command("launchctl", "list").Output()
+			out, err := serviceCmdOutput("launchctl", "list")
 			if err == nil && strings.Contains(string(out), DefaultServiceLabel) {
 				info.Active = true
 			}
@@ -287,7 +307,7 @@ func Status(baseDir string, homeOverride ...string) (*ServiceInfo, error) {
 				info.Installed = true
 				info.ConfigPath = legacyPlistPath
 				info.Label = LegacyServiceLabel
-				out, err := exec.Command("launchctl", "list").Output()
+				out, err := serviceCmdOutput("launchctl", "list")
 				if err == nil && strings.Contains(string(out), LegacyServiceLabel) {
 					info.Active = true
 				}
@@ -302,7 +322,7 @@ func Status(baseDir string, homeOverride ...string) (*ServiceInfo, error) {
 
 		if _, err := os.Stat(timerPath); err == nil {
 			info.Installed = true
-			out, err := exec.Command("systemctl", "--user", "is-active", DefaultSystemdService+".timer").Output()
+			out, err := serviceCmdOutput("systemctl", "--user", "is-active", DefaultSystemdService+".timer")
 			if err == nil && strings.TrimSpace(string(out)) == "active" {
 				info.Active = true
 			}
@@ -339,9 +359,9 @@ func Install(binaryPath, baseDir string, homeOverride ...string) (*ServiceInfo, 
 		// Unload and clean up legacy plist if present from earlier versions
 		legacyPlistPath := filepath.Join(home, "Library", "LaunchAgents", LegacyServiceLabel+".plist")
 		if _, err := os.Stat(legacyPlistPath); err == nil {
-			_ = exec.Command("launchctl", "unload", legacyPlistPath).Run()
+			_ = runServiceCmd("launchctl", "unload", legacyPlistPath)
 			uid := os.Getuid()
-			_ = exec.Command("launchctl", "bootout", fmt.Sprintf("gui/%d", uid), legacyPlistPath).Run()
+			_ = runServiceCmd("launchctl", "bootout", fmt.Sprintf("gui/%d", uid), legacyPlistPath)
 			_ = os.Remove(legacyPlistPath)
 		}
 
@@ -365,21 +385,19 @@ func Install(binaryPath, baseDir string, homeOverride ...string) (*ServiceInfo, 
 		}
 
 		// Unload existing service if already registered
-		_ = exec.Command("launchctl", "unload", plistPath).Run()
+		_ = runServiceCmd("launchctl", "unload", plistPath)
 		uid := os.Getuid()
-		_ = exec.Command("launchctl", "bootout", fmt.Sprintf("gui/%d", uid), plistPath).Run()
+		_ = runServiceCmd("launchctl", "bootout", fmt.Sprintf("gui/%d", uid), plistPath)
 
 		if err := os.WriteFile(plistPath, plistData, 0644); err != nil {
 			return nil, fmt.Errorf("failed to write plist file: %w", err)
 		}
 
 		// Load service with launchctl
-		cmd := exec.Command("launchctl", "load", plistPath)
-		if out, err := cmd.CombinedOutput(); err != nil {
+		if out, err := serviceCmdCombinedOutput("launchctl", "load", plistPath); err != nil {
 			// Try bootstrap as fallback on modern macOS
 			uid := os.Getuid()
-			bootCmd := exec.Command("launchctl", "bootstrap", fmt.Sprintf("gui/%d", uid), plistPath)
-			if bOut, bErr := bootCmd.CombinedOutput(); bErr != nil {
+			if bOut, bErr := serviceCmdCombinedOutput("launchctl", "bootstrap", fmt.Sprintf("gui/%d", uid), plistPath); bErr != nil {
 				return nil, fmt.Errorf("launchctl load failed: %s (%w)", strings.TrimSpace(string(out)+" "+string(bOut)), err)
 			}
 		}
@@ -420,8 +438,8 @@ func Install(binaryPath, baseDir string, homeOverride ...string) (*ServiceInfo, 
 			return nil, err
 		}
 
-		_ = exec.Command("systemctl", "--user", "daemon-reload").Run()
-		if out, err := exec.Command("systemctl", "--user", "enable", "--now", DefaultSystemdService+".timer").CombinedOutput(); err != nil {
+		_ = runServiceCmd("systemctl", "--user", "daemon-reload")
+		if out, err := serviceCmdCombinedOutput("systemctl", "--user", "enable", "--now", DefaultSystemdService+".timer"); err != nil {
 			return nil, fmt.Errorf("failed to enable systemd timer: %s (%w)", strings.TrimSpace(string(out)), err)
 		}
 
@@ -444,9 +462,9 @@ func Uninstall(baseDir string, homeOverride ...string) error {
 	if runtime.GOOS == "darwin" {
 		plistPath := LaunchAgentPath(home)
 		// Try unloading via launchctl
-		_ = exec.Command("launchctl", "unload", plistPath).Run()
+		_ = runServiceCmd("launchctl", "unload", plistPath)
 		uid := os.Getuid()
-		_ = exec.Command("launchctl", "bootout", fmt.Sprintf("gui/%d", uid), plistPath).Run()
+		_ = runServiceCmd("launchctl", "bootout", fmt.Sprintf("gui/%d", uid), plistPath)
 
 		if err := os.Remove(plistPath); err != nil && !os.IsNotExist(err) {
 			return fmt.Errorf("failed to remove plist file: %w", err)
@@ -454,9 +472,9 @@ func Uninstall(baseDir string, homeOverride ...string) error {
 
 		// Also clean up legacy plist if present
 		legacyPlistPath := filepath.Join(home, "Library", "LaunchAgents", LegacyServiceLabel+".plist")
-		_ = exec.Command("launchctl", "unload", legacyPlistPath).Run()
+		_ = runServiceCmd("launchctl", "unload", legacyPlistPath)
 		uid = os.Getuid()
-		_ = exec.Command("launchctl", "bootout", fmt.Sprintf("gui/%d", uid), legacyPlistPath).Run()
+		_ = runServiceCmd("launchctl", "bootout", fmt.Sprintf("gui/%d", uid), legacyPlistPath)
 		_ = os.Remove(legacyPlistPath)
 
 		_ = AppendDaemonLog(logPath, "INFO", "daemon service uninstalled")
@@ -464,10 +482,10 @@ func Uninstall(baseDir string, homeOverride ...string) error {
 	}
 
 	if runtime.GOOS == "linux" {
-		_ = exec.Command("systemctl", "--user", "disable", "--now", DefaultSystemdService+".timer").Run()
+		_ = runServiceCmd("systemctl", "--user", "disable", "--now", DefaultSystemdService+".timer")
 		_ = os.Remove(SystemdTimerPath(home))
 		_ = os.Remove(SystemdServicePath(home))
-		_ = exec.Command("systemctl", "--user", "daemon-reload").Run()
+		_ = runServiceCmd("systemctl", "--user", "daemon-reload")
 
 		_ = AppendDaemonLog(logPath, "INFO", "daemon service uninstalled")
 		return nil

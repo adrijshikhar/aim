@@ -6,6 +6,7 @@ import (
 	"crypto/ed25519"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -110,8 +111,11 @@ func (m *LeaseManager) InstallLease(sourcePeer, profileName string, resp *LeaseR
 	// Protect existing permanent user profiles from being overwritten or deleted as leases
 	if info, err := os.Stat(cleanTargetDir); err == nil && info.IsDir() {
 		leaseFile := filepath.Join(cleanTargetDir, ".aim-lease.json")
-		if _, err := os.Stat(leaseFile); os.IsNotExist(err) {
-			entries, _ := os.ReadDir(cleanTargetDir)
+		if _, err := os.Stat(leaseFile); errors.Is(err, os.ErrNotExist) {
+			entries, readErr := os.ReadDir(cleanTargetDir)
+			if readErr != nil {
+				return "", fmt.Errorf("failed to inspect existing profile directory %q: %w", localProfileName, readErr)
+			}
 			if len(entries) > 0 {
 				return "", fmt.Errorf("target profile %q already exists and is not a leased profile", localProfileName)
 			}
@@ -467,7 +471,7 @@ func (m *LeaseManager) IsLeaseExpired(localProfileName string) bool {
 }
 
 // ScrubCredentials thoroughly scrubs sensitive tokens and keys from a leased profile directory.
-func (m *LeaseManager) ScrubCredentials(targetDir string) {
+func (m *LeaseManager) ScrubCredentials(targetDir string) error {
 	credentialFiles := []string{
 		".claude/.credentials.json",
 		".claude/auth.json",
@@ -484,13 +488,27 @@ func (m *LeaseManager) ScrubCredentials(targetDir string) {
 		".local/share/uv/credentials/credentials.toml",
 		".local/share/uv/credentials/credentials.toml.lock",
 	}
+	var errs []error
 	for _, rel := range credentialFiles {
 		p := filepath.Join(targetDir, filepath.FromSlash(rel))
-		if fi, err := os.Stat(p); err == nil && !fi.IsDir() {
-			_ = os.WriteFile(p, make([]byte, fi.Size()), 0600)
-			_ = os.Remove(p)
+		fi, err := os.Stat(p)
+		if err != nil {
+			if !errors.Is(err, os.ErrNotExist) {
+				errs = append(errs, fmt.Errorf("stat %s: %w", rel, err))
+			}
+			continue
+		}
+		if fi.IsDir() {
+			continue
+		}
+		if err := os.WriteFile(p, make([]byte, fi.Size()), 0o600); err != nil {
+			errs = append(errs, fmt.Errorf("zero %s: %w", rel, err))
+		}
+		if err := os.Remove(p); err != nil && !errors.Is(err, os.ErrNotExist) {
+			errs = append(errs, fmt.Errorf("remove %s: %w", rel, err))
 		}
 	}
+	return errors.Join(errs...)
 }
 
 // RevokeLease marks a local profile as revoked and immediately scrubs all credentials from disk.
@@ -553,22 +571,30 @@ func (m *LeaseManager) updateLeaseStatus(localProfileName, leaseID string, activ
 		return err
 	}
 	writeErr := merge.AtomicWrite(metaFile, updated, 0o600)
+	var errs []error
+	if writeErr != nil {
+		errs = append(errs, writeErr)
+	}
 	if !active {
-		m.ScrubCredentials(cleanTargetDir)
+		if err := m.ScrubCredentials(cleanTargetDir); err != nil {
+			errs = append(errs, fmt.Errorf("scrub credentials: %w", err))
+		}
 		seenAgents := make(map[string]bool)
 		purgeOnce := func(ag string) {
 			if ag == "" || seenAgents[ag] {
 				return
 			}
 			seenAgents[ag] = true
-			_ = profile.PurgeProfileKeychain(ag, cleanTargetDir)
+			if err := profile.PurgeProfileKeychain(ag, cleanTargetDir); err != nil {
+				errs = append(errs, fmt.Errorf("purge keychain for %s: %w", ag, err))
+			}
 		}
 		purgeOnce(meta.Agent)
 		for _, ag := range meta.Agents {
 			purgeOnce(ag)
 		}
 	}
-	return writeErr
+	return errors.Join(errs...)
 }
 
 // GetLeaseMeta retrieves the lease metadata for a leased profile if it exists.
@@ -750,6 +776,9 @@ func (m *LeaseManager) NotifyHostLeaseReleased(sourcePeer, leaseID string) {
 func (m *LeaseManager) CleanExpiredLeases() (int, error) {
 	entries, err := os.ReadDir(m.profilesDir)
 	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return 0, nil
+		}
 		return 0, err
 	}
 	cleaned := 0

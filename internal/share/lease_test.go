@@ -536,7 +536,9 @@ func TestLeaseManagerScrubCredentials(t *testing.T) {
 	_ = os.WriteFile(agyCreds, []byte("super-secret-agy-token"), 0600)
 	_ = os.WriteFile(userFile, []byte("keep-my-notes"), 0600)
 
-	mgr.ScrubCredentials(targetDir)
+	if err := mgr.ScrubCredentials(targetDir); err != nil {
+		t.Fatalf("ScrubCredentials failed: %v", err)
+	}
 
 	if _, err := os.Stat(claudeCreds); !os.IsNotExist(err) {
 		t.Errorf("expected claude credentials to be scrubbed and removed")
@@ -834,5 +836,131 @@ func TestPeerMatchesIdentifier_LocalSuffix(t *testing.T) {
 		if got := peerMatchesIdentifier(peer, tc.id); got != tc.want {
 			t.Errorf("peerMatchesIdentifier(%q) = %v, want %v", tc.id, got, tc.want)
 		}
+	}
+}
+
+func TestLeaseManager_InstallLease_FailsClosedOnUnreadableDir(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("skipping permission test when running as root")
+	}
+	mgr, profilesDir := setupTestLeaseManager(t)
+	targetDir := filepath.Join(profilesDir, "peer-a:permprof")
+	if err := os.MkdirAll(targetDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(targetDir, "secret.txt"), []byte("keep"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(targetDir, 0o000); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(targetDir, 0o700) })
+
+	resp := &LeaseResponse{
+		Status:      "approved",
+		LeaseID:     "ls_unreadable",
+		ProfileName: "permprof",
+		Agent:       "claude",
+		ExpiresAt:   time.Now().Add(time.Hour),
+		Payload:     &SharePayload{Files: map[string]string{}},
+	}
+	if _, err := mgr.InstallLease("peer-a", "permprof", resp); err == nil {
+		t.Fatalf("expected InstallLease to fail closed on unreadable permanent profile directory")
+	}
+}
+
+func TestLeaseManager_RecordLeaseHeartbeat_AndGuards(t *testing.T) {
+	mgr, profilesDir := setupTestLeaseManager(t)
+	profName := "peer-a:hb"
+	profDir := filepath.Join(profilesDir, profName)
+	if err := os.MkdirAll(profDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	oldTime := time.Now().Add(-10 * time.Minute).UTC()
+	meta := LeaseMeta{
+		LeaseID:        "ls_hb_1",
+		SourcePeer:     "peer-a",
+		SourceProfile:  "hb",
+		Agent:          "codex",
+		GrantedAt:      oldTime,
+		ExpiresAt:      time.Now().Add(time.Hour),
+		LastVerifiedAt: oldTime,
+	}
+	data, _ := json.MarshalIndent(meta, "", "  ")
+	if err := os.WriteFile(filepath.Join(profDir, ".aim-lease.json"), data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := mgr.RecordLeaseHeartbeat(profName, "", true); err == nil {
+		t.Errorf("expected error for empty lease_id")
+	}
+	if err := mgr.RecordLeaseHeartbeat("../escape", "ls_hb_1", true); err == nil {
+		t.Errorf("expected error for traversal profile name")
+	}
+	// Mismatched lease_id must be a no-op
+	if err := mgr.RecordLeaseHeartbeat(profName, "ls_other", false); err != nil {
+		t.Fatalf("unexpected error on mismatched lease_id: %v", err)
+	}
+	got, err := mgr.GetLeaseMeta(profName)
+	if err != nil || got.Revoked {
+		t.Fatalf("expected mismatched lease_id not to revoke lease, err=%v revoked=%v", err, got != nil && got.Revoked)
+	}
+	// Active heartbeat updates LastVerifiedAt
+	if err := mgr.RecordLeaseHeartbeat(profName, "ls_hb_1", true); err != nil {
+		t.Fatalf("RecordLeaseHeartbeat active failed: %v", err)
+	}
+	got, err = mgr.GetLeaseMeta(profName)
+	if err != nil || !got.LastVerifiedAt.After(oldTime) {
+		t.Fatalf("expected LastVerifiedAt to advance, old=%v got=%v err=%v", oldTime, got.LastVerifiedAt, err)
+	}
+	// Inactive heartbeat revokes and scrubs
+	if err := mgr.RecordLeaseHeartbeat(profName, "ls_hb_1", false); err != nil {
+		t.Fatalf("RecordLeaseHeartbeat revoke failed: %v", err)
+	}
+	got, err = mgr.GetLeaseMeta(profName)
+	if err != nil || !got.Revoked {
+		t.Fatalf("expected lease to be revoked, err=%v got=%+v", err, got)
+	}
+	// Subsequent active heartbeat must NOT un-revoke
+	if err := mgr.RecordLeaseHeartbeat(profName, "ls_hb_1", true); err != nil {
+		t.Fatalf("unexpected error on active heartbeat after revoke: %v", err)
+	}
+	got, err = mgr.GetLeaseMeta(profName)
+	if err != nil || !got.Revoked {
+		t.Fatalf("expected revoked lease to stay revoked, err=%v got=%+v", err, got)
+	}
+}
+
+func TestLeaseManager_ScrubCredentials_ReturnsErrorOnUnremovable(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("skipping permission test when running as root")
+	}
+	mgr, profilesDir := setupTestLeaseManager(t)
+	profDir := filepath.Join(profilesDir, "peer-a:ro")
+	codexDir := filepath.Join(profDir, ".codex")
+	if err := os.MkdirAll(codexDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(codexDir, "auth.json"), []byte(`{"secret":"tok"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	meta := LeaseMeta{
+		LeaseID:    "ls_ro",
+		SourcePeer: "peer-a",
+		Agent:      "codex",
+		ExpiresAt:  time.Now().Add(time.Hour),
+	}
+	metaBytes, _ := json.MarshalIndent(meta, "", "  ")
+	if err := os.WriteFile(filepath.Join(profDir, ".aim-lease.json"), metaBytes, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// Lock .codex directory read-only so zero-write/remove fails
+	if err := os.Chmod(codexDir, 0o500); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(codexDir, 0o700) })
+
+	if err := mgr.RevokeLease("peer-a:ro"); err == nil {
+		t.Fatalf("expected RevokeLease to return error when credential scrub fails")
 	}
 }

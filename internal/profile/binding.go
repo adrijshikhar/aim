@@ -7,6 +7,8 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+
+	"github.com/aim-cli/aim/internal/merge"
 )
 
 const ProfileFileName = ".aim-profile"
@@ -86,7 +88,7 @@ func BindDirectory(dir, profileName string) (string, error) {
 
 	targetPath := filepath.Join(absDir, ProfileFileName)
 	content := fmt.Sprintf("%s\n", cleanName)
-	if err := os.WriteFile(targetPath, []byte(content), 0644); err != nil {
+	if err := merge.AtomicWrite(targetPath, []byte(content), 0o600); err != nil {
 		return "", fmt.Errorf("failed to write %s: %w", ProfileFileName, err)
 	}
 

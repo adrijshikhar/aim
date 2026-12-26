@@ -154,7 +154,9 @@ func (s *RefusalStore) saveRecords(records map[string]RefusalRecord) error {
 	if err := os.MkdirAll(dir, 0700); err != nil {
 		return fmt.Errorf("failed to create refusal store directory: %w", err)
 	}
-	_ = os.Chmod(dir, 0700)
+	if err := os.Chmod(dir, 0700); err != nil {
+		return fmt.Errorf("failed to set refusal store directory permissions: %w", err)
+	}
 
 	data, err := json.MarshalIndent(records, "", "  ")
 	if err != nil {
@@ -168,7 +170,11 @@ func (s *RefusalStore) saveRecords(records map[string]RefusalRecord) error {
 	tmpName := tmpFile.Name()
 
 	// Ensure 0600 permissions
-	_ = tmpFile.Chmod(0600)
+	if err := tmpFile.Chmod(0600); err != nil {
+		_ = tmpFile.Close()
+		_ = os.Remove(tmpName)
+		return fmt.Errorf("failed to set temporary refusal file permissions: %w", err)
+	}
 
 	if _, err := tmpFile.Write(data); err != nil {
 		_ = tmpFile.Close()
@@ -192,6 +198,8 @@ func (s *RefusalStore) saveRecords(records map[string]RefusalRecord) error {
 		return fmt.Errorf("failed to commit refusal file: %w", err)
 	}
 
-	_ = os.Chmod(s.filePath, 0600)
+	if err := os.Chmod(s.filePath, 0600); err != nil {
+		return fmt.Errorf("failed to set refusal file permissions: %w", err)
+	}
 	return nil
 }

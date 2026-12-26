@@ -56,10 +56,10 @@ func runHookGuard(cmd *cobra.Command, args []string, stdinReader io.Reader) erro
 		if f, ok := stdinReader.(*os.File); ok {
 			fi, err := f.Stat()
 			if err == nil && (fi.Mode()&os.ModeCharDevice) == 0 {
-				stdinBytes, _ = io.ReadAll(f)
+				stdinBytes, _ = io.ReadAll(io.LimitReader(f, 1<<20))
 			}
 		} else {
-			stdinBytes, _ = io.ReadAll(stdinReader)
+			stdinBytes, _ = io.ReadAll(io.LimitReader(stdinReader, 1<<20))
 		}
 	}
 

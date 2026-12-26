@@ -832,6 +832,274 @@ func TestServer_HandlePing_DoesNotReflectHostHeader(t *testing.T) {
 	}
 }
 
+func TestServer_HandlePoll_EvictsRevokedApprovedResult(t *testing.T) {
+	store := NewStore(t.TempDir())
+	defer func() { _ = store.Close() }()
+	srv := NewServer(store, t.TempDir(), "lender-1", 0)
+
+	const reqID = "req_evict_1"
+	const leaseID = "ls_evict_1"
+	if err := store.SaveGrantedLease(GrantedLease{
+		LeaseID:     leaseID,
+		ProfileName: "work",
+		Agent:       "codex",
+		ExpiresAt:   time.Now().Add(time.Hour),
+		Revoked:     true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	srv.approvedResults[reqID] = &LeaseResponse{
+		Status:    "approved",
+		LeaseID:   leaseID,
+		ExpiresAt: time.Now().Add(time.Hour),
+		Payload:   &SharePayload{Files: map[string]string{".codex/auth.json": "c2VjcmV0"}},
+	}
+
+	req := httptest.NewRequestWithContext(context.Background(), http.MethodGet, "/api/share/poll?request_id="+reqID, nil)
+	req.RemoteAddr = "127.0.0.1:50001"
+	w := httptest.NewRecorder()
+	srv.handlePoll(w, req)
+
+	if w.Code != http.StatusGone {
+		t.Fatalf("expected 410 Gone, got %d", w.Code)
+	}
+	srv.pendingMu.Lock()
+	_, stillPresent := srv.approvedResults[reqID]
+	srv.pendingMu.Unlock()
+	if stillPresent {
+		t.Fatalf("expected revoked approvedResult %q to be evicted from memory", reqID)
+	}
+}
+
+func TestServer_ApproveRequest_FailsWhenApprovedCredentialsMissing(t *testing.T) {
+	aimDir := t.TempDir()
+	store := NewStore(aimDir)
+	defer func() { _ = store.Close() }()
+	profilesDir := filepath.Join(aimDir, "profiles")
+
+	const reqID = "req_missing_creds"
+	const leaseID = "ls_missing_creds"
+	if err := store.SaveShareRequest(ShareRequestRecord{
+		ID:          reqID,
+		Direction:   "incoming",
+		PeerID:      "borrower-1",
+		ProfileName: "deleted-prof",
+		Agent:       "codex",
+		Status:      "approved",
+		LeaseID:     leaseID,
+		ExpiresAt:   time.Now().Add(time.Hour),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.SaveGrantedLease(GrantedLease{
+		LeaseID:     leaseID,
+		ProfileName: "deleted-prof",
+		Agent:       "codex",
+		ExpiresAt:   time.Now().Add(time.Hour),
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	srv := NewServer(store, profilesDir, "lender-1", 0)
+	if _, err := srv.ApproveRequest(reqID); err == nil {
+		t.Fatalf("expected ApproveRequest to return error when credentials cannot be packaged")
+	}
+}
+
+func TestServer_SetKeypair_ConcurrentAccess(t *testing.T) {
+	store := NewStore(t.TempDir())
+	defer func() { _ = store.Close() }()
+	srv := NewServer(store, t.TempDir(), "node-1", 0)
+	pub, priv, err := EnsureNodeKeypair(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for range 200 {
+			srv.SetKeypair(pub, priv)
+		}
+	}()
+	for range 200 {
+		_ = srv.PublicKey()
+		_ = srv.PrivateKey()
+	}
+	<-done
+}
+
+func TestServer_RequireLocalAdmin_CSRFGuards(t *testing.T) {
+	tests := []struct {
+		name        string
+		remoteAddr  string
+		contentType string
+		origin      string
+		referer     string
+		secFetch    string
+		wantErr     bool
+	}{
+		{name: "valid loopback json", remoteAddr: "127.0.0.1:5000", contentType: "application/json", origin: "http://localhost:4318", secFetch: "same-origin"},
+		{name: "rejects non-loopback", remoteAddr: "10.0.0.5:5000", contentType: "application/json", wantErr: true},
+		{name: "rejects text/plain content type", remoteAddr: "127.0.0.1:5000", contentType: "text/plain", wantErr: true},
+		{name: "rejects foreign origin", remoteAddr: "127.0.0.1:5000", contentType: "application/json", origin: "https://evil.example", wantErr: true},
+		{name: "rejects foreign referer", remoteAddr: "127.0.0.1:5000", contentType: "application/json", referer: "https://evil.example/page", wantErr: true},
+		{name: "rejects cross-site sec-fetch-site", remoteAddr: "127.0.0.1:5000", contentType: "application/json", secFetch: "cross-site", wantErr: true},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			req := httptest.NewRequestWithContext(context.Background(), http.MethodPost, "/admin", nil)
+			req.RemoteAddr = tc.remoteAddr
+			if tc.contentType != "" {
+				req.Header.Set("Content-Type", tc.contentType)
+			}
+			if tc.origin != "" {
+				req.Header.Set("Origin", tc.origin)
+			}
+			if tc.referer != "" {
+				req.Header.Set("Referer", tc.referer)
+			}
+			if tc.secFetch != "" {
+				req.Header.Set("Sec-Fetch-Site", tc.secFetch)
+			}
+			err := requireLocalAdmin(req)
+			if tc.wantErr && err == nil {
+				t.Errorf("expected error, got nil")
+			}
+			if !tc.wantErr && err != nil {
+				t.Errorf("unexpected error: %v", err)
+			}
+		})
+	}
+}
+
+func TestServer_CallerMatchesGrantedBorrower(t *testing.T) {
+	tests := []struct {
+		name       string
+		remoteAddr string
+		granted    *GrantedLease
+		claimedID  string
+		want       bool
+	}{
+		{name: "nil granted lease", remoteAddr: "100.64.0.2:1234", granted: nil, want: false},
+		{name: "matching VPN IP", remoteAddr: "100.64.0.2:1234", granted: &GrantedLease{BorrowerIP: "100.64.0.2"}, want: true},
+		{name: "mismatched VPN IP", remoteAddr: "100.64.0.9:1234", granted: &GrantedLease{BorrowerIP: "100.64.0.2"}, want: false},
+		{name: "loopback matching borrower id", remoteAddr: "127.0.0.1:1234", granted: &GrantedLease{BorrowerIP: "127.0.0.1", BorrowerID: "peer-a"}, claimedID: "peer-a", want: true},
+		{name: "loopback mismatched borrower id", remoteAddr: "127.0.0.1:1234", granted: &GrantedLease{BorrowerIP: "127.0.0.1", BorrowerID: "peer-a"}, claimedID: "peer-b", want: false},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := callerMatchesGrantedBorrower(tc.remoteAddr, tc.granted, tc.claimedID); got != tc.want {
+				t.Errorf("callerMatchesGrantedBorrower = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestServer_HandleLeaseStatus_And_HandleCancel(t *testing.T) {
+	aimDir := t.TempDir()
+	store := NewStore(aimDir)
+	defer func() { _ = store.Close() }()
+	profilesDir := filepath.Join(aimDir, "profiles")
+	srv := NewServer(store, profilesDir, "host-1", 0)
+
+	if err := store.SaveGrantedLease(GrantedLease{
+		LeaseID:     "ls_active",
+		ProfileName: "work",
+		Agent:       "codex",
+		ExpiresAt:   time.Now().Add(time.Hour),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.SaveGrantedLease(GrantedLease{
+		LeaseID:     "ls_revoked",
+		ProfileName: "work",
+		Agent:       "codex",
+		ExpiresAt:   time.Now().Add(time.Hour),
+		Revoked:     true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.SaveGrantedLease(GrantedLease{
+		LeaseID:     "ls_expired",
+		ProfileName: "work",
+		Agent:       "codex",
+		ExpiresAt:   time.Now().Add(-time.Minute),
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// On-disk borrowed lease fallback
+	borrowedDir := filepath.Join(profilesDir, "peer-a:work")
+	if err := os.MkdirAll(borrowedDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	metaBytes, _ := json.Marshal(LeaseMeta{LeaseID: "ls_disk", ExpiresAt: time.Now().Add(time.Hour)})
+	if err := os.WriteFile(filepath.Join(borrowedDir, ".aim-lease.json"), metaBytes, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	statusCases := []struct {
+		name       string
+		leaseID    string
+		wantActive bool
+		wantRev    bool
+		wantExp    bool
+	}{
+		{name: "active granted", leaseID: "ls_active", wantActive: true},
+		{name: "revoked granted", leaseID: "ls_revoked", wantRev: true},
+		{name: "expired granted", leaseID: "ls_expired", wantExp: true},
+		{name: "borrowed on disk", leaseID: "ls_disk", wantActive: true},
+		{name: "unknown lease", leaseID: "ls_missing", wantRev: true, wantExp: true},
+	}
+	for _, tc := range statusCases {
+		t.Run(tc.name, func(t *testing.T) {
+			req := httptest.NewRequestWithContext(context.Background(), http.MethodGet, "/api/share/lease/status?lease_id="+tc.leaseID, nil)
+			req.RemoteAddr = "127.0.0.1:50000"
+			w := httptest.NewRecorder()
+			srv.handleLeaseStatus(w, req)
+			if w.Code != http.StatusOK {
+				t.Fatalf("expected 200 OK, got %d: %s", w.Code, w.Body.String())
+			}
+			var resp LeaseStatusResponse
+			if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
+				t.Fatal(err)
+			}
+			if resp.Active != tc.wantActive || resp.Revoked != tc.wantRev || resp.Expired != tc.wantExp {
+				t.Errorf("got %+v, want active=%v revoked=%v expired=%v", resp, tc.wantActive, tc.wantRev, tc.wantExp)
+			}
+		})
+	}
+
+	// Cancel: reject public IP, bad JSON, and cancel a pending request
+	reqPub := httptest.NewRequestWithContext(context.Background(), http.MethodPost, "/api/share/cancel", strings.NewReader(`{"request_id":"req_1"}`))
+	reqPub.RemoteAddr = "203.0.113.10:50000"
+	wPub := httptest.NewRecorder()
+	srv.handleCancel(wPub, reqPub)
+	if wPub.Code != http.StatusForbidden {
+		t.Errorf("expected 403 for public IP cancel, got %d", wPub.Code)
+	}
+
+	if err := store.SaveShareRequest(ShareRequestRecord{
+		ID:          "req_cancel_ok",
+		Direction:   "incoming",
+		PeerID:      "peer-x",
+		ProfileName: "work",
+		Agent:       "codex",
+		Status:      "pending",
+		ExpiresAt:   time.Now().Add(time.Hour),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	reqCancel := httptest.NewRequestWithContext(context.Background(), http.MethodPost, "/api/share/cancel", strings.NewReader(`{"request_id":"req_cancel_ok"}`))
+	reqCancel.RemoteAddr = "127.0.0.1:50000"
+	wCancel := httptest.NewRecorder()
+	srv.handleCancel(wCancel, reqCancel)
+	if wCancel.Code != http.StatusOK || !strings.Contains(wCancel.Body.String(), `"ok":true`) {
+		t.Fatalf("expected cancel ok:true, got %d: %s", wCancel.Code, wCancel.Body.String())
+	}
+}
+
 func TestServer_HandleNotifyRelease_RejectsSpoofedCallerAndUnknownLease(t *testing.T) {
 	store := NewStore(t.TempDir())
 	defer func() { _ = store.Close() }()

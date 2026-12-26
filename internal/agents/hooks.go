@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"strings"
 )
 
 var validProfileNameRegex = regexp.MustCompile(`^[a-zA-Z0-9_\-\.:]+$`)
@@ -13,7 +14,12 @@ var validProfileNameRegex = regexp.MustCompile(`^[a-zA-Z0-9_\-\.:]+$`)
 // It ensures host hooks, host hooks.json, and host plugins are never symlinked or executed,
 // and installs the aim hook guard for prompt/tool execution.
 func SetupLeasedProfileHooks(agentName, profileName, profileDir string) error {
-	if !validProfileNameRegex.MatchString(profileName) {
+	if !validProfileNameRegex.MatchString(profileName) ||
+		profileName == "." || profileName == ".." ||
+		strings.Contains(profileName, "..") ||
+		strings.Count(profileName, ":") > 1 ||
+		strings.HasPrefix(profileName, ":") ||
+		strings.HasSuffix(profileName, ":") {
 		return fmt.Errorf("invalid profile name %q: contains unsafe characters", profileName)
 	}
 	return setupLeasedProfileHooks(agentName, profileName, profileDir)

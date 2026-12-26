@@ -60,3 +60,70 @@ func TestBridge_WriteAndReadHandoffBrief(t *testing.T) {
 		t.Errorf("expected notes %q, got %q", s.Summary, readBrief.Notes)
 	}
 }
+
+func TestBridge_EdgeCases_And_ResolveRepoAndBranch(t *testing.T) {
+	t.Run("BranchToKey sanitization and truncation", func(t *testing.T) {
+		longBranch := "feat/" + string(make([]byte, 120))
+		if got := catalyst.BranchToKey(""); got != "default" {
+			t.Errorf("empty branch = %q, want default", got)
+		}
+		if got := catalyst.BranchToKey(`feat\sub/branch`); got != "feat-sub-branch" {
+			t.Errorf("backslash/slash branch = %q, want feat-sub-branch", got)
+		}
+		if got := catalyst.BranchToKey(longBranch); len(got) != 80 {
+			t.Errorf("long branch key len = %d, want 80", len(got))
+		}
+	})
+
+	t.Run("WriteHandoffBrief rejects nil session", func(t *testing.T) {
+		b := catalyst.NewBridge()
+		if _, err := b.WriteHandoffBrief(t.TempDir(), "main", nil); err == nil {
+			t.Fatalf("expected error for nil session")
+		}
+	})
+
+	t.Run("WriteHandoffBrief uses default goal when title is empty", func(t *testing.T) {
+		b := catalyst.NewBridge()
+		tmpDir := t.TempDir()
+		s := session.NewSession("id-1", "", "codex", "work", false, time.Now())
+		if _, err := b.WriteHandoffBrief(tmpDir, "main", &s); err != nil {
+			t.Fatalf("WriteHandoffBrief failed: %v", err)
+		}
+		got, err := b.ReadHandoffBrief(tmpDir, "main")
+		if err != nil {
+			t.Fatalf("ReadHandoffBrief failed: %v", err)
+		}
+		if got.Goal != "Continue session: AIM Resumed Session" {
+			t.Errorf("goal = %q, want default goal", got.Goal)
+		}
+	})
+
+	t.Run("ReadHandoffBrief handles missing and corrupt files", func(t *testing.T) {
+		b := catalyst.NewBridge()
+		tmpDir := t.TempDir()
+		if _, err := b.ReadHandoffBrief(tmpDir, "missing"); err == nil {
+			t.Fatalf("expected error for missing brief")
+		}
+		dir := filepath.Join(tmpDir, ".catalyst", "handoffs")
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "corrupt.json"), []byte("{not-json"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := b.ReadHandoffBrief(tmpDir, "corrupt"); err == nil {
+			t.Fatalf("expected error for corrupt brief")
+		}
+	})
+
+	t.Run("ResolveRepoAndBranch non-git dir falls back to default", func(t *testing.T) {
+		nonGit := t.TempDir()
+		root, branch, err := catalyst.ResolveRepoAndBranch(nonGit)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if root != nonGit || branch != "default" {
+			t.Errorf("got (%q, %q), want (%q, default)", root, branch, nonGit)
+		}
+	})
+}

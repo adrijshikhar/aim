@@ -350,7 +350,10 @@ func (m Model) updateDoctorDrawer(msg tea.KeyMsg) (Model, tea.Cmd) {
 	m.doctorDrawer.keys = m.keys.DoctorDrawer
 	m.doctorDrawer.help = m.help
 	sub, cmd := m.doctorDrawer.Update(msg)
-	d := sub.(DoctorDrawer)
+	d, ok := sub.(DoctorDrawer)
+	if !ok {
+		return m, cmd
+	}
 	action := d.pendingAction
 	d.pendingAction = nil
 	m.doctorDrawer = d

@@ -38,7 +38,10 @@ func scanTop(data []byte) ([]member, error) {
 		if err != nil {
 			return nil, err
 		}
-		key := kt.(string)
+		key, ok := kt.(string)
+		if !ok {
+			return nil, ErrUnsafeJSON
+		}
 		if seen[key] {
 			return nil, ErrUnsafeJSON
 		}

@@ -785,19 +785,27 @@ func (m *ProfileManager) RenameProfile(oldName, newName string, cfg *config.Conf
 	cfg.RenameProfile(oldName, newName)
 	if err := config.SaveConfig(cfg); err != nil {
 		// Rollback directory rename and in-memory config if saving config fails
-		if oldDirExists {
-			_ = os.Rename(newDir, oldDir)
-		}
 		cfg.RenameProfile(newName, oldName)
-		return fmt.Errorf("failed to update config for renamed profile: %w", err)
+		errs := []error{fmt.Errorf("failed to update config for renamed profile: %w", err)}
+		if oldDirExists {
+			if rbErr := os.Rename(newDir, oldDir); rbErr != nil {
+				errs = append(errs, fmt.Errorf("rollback directory rename: %w", rbErr))
+			}
+		}
+		return errors.Join(errs...)
 	}
 	if err := m.MergeStateStore().Rename(oldName, newName); err != nil {
 		cfg.RenameProfile(newName, oldName)
-		_ = config.SaveConfig(cfg)
-		if oldDirExists {
-			_ = os.Rename(newDir, oldDir)
+		errs := []error{fmt.Errorf("failed to rename merge state: %w", err)}
+		if rbErr := config.SaveConfig(cfg); rbErr != nil {
+			errs = append(errs, fmt.Errorf("rollback config save: %w", rbErr))
 		}
-		return fmt.Errorf("failed to rename merge state: %w", err)
+		if oldDirExists {
+			if rbErr := os.Rename(newDir, oldDir); rbErr != nil {
+				errs = append(errs, fmt.Errorf("rollback directory rename: %w", rbErr))
+			}
+		}
+		return errors.Join(errs...)
 	}
 	if oldDirExists {
 		if err := MigrateClaudeScopedKeychain(filepath.Join(oldDir, ".claude"), filepath.Join(newDir, ".claude")); err != nil {
