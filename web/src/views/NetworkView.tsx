@@ -505,7 +505,7 @@ export function NetworkView({ profiles = [] }: NetworkViewProps) {
     const agent = profObj?.agent || 'claude';
     const existingConfig = data?.shared_profiles?.find((s) => s.name === profileName);
     const ttlStr = existingConfig?.max_lease_ttl
-      ? `${Math.max(1, Math.round(existingConfig.max_lease_ttl / 1e9 / 3600))}h`
+      ? `${existingConfig.max_lease_ttl}ns`
       : '4h';
     try {
       await toggleShareProfile({
@@ -670,7 +670,7 @@ export function NetworkView({ profiles = [] }: NetworkViewProps) {
       await revokeShareLease(leaseId);
       toast({
         title: 'Lease Revoked',
-        description: `Revoked credential lease ${leaseId}. Your teammate's aim removes the credentials at its next lease check at the latest.`,
+        description: `Revoked credential lease ${leaseId}. Your teammate's aim removes the credentials once it receives the notice or its next lease check gets through.`,
         variant: 'success',
       });
       await loadStatus(false);
@@ -795,8 +795,8 @@ export function NetworkView({ profiles = [] }: NetworkViewProps) {
         auto: 'Global Sharing: Auto Approve',
       };
       const descs: Record<ShareMode, string> = {
-        off: 'Profile sharing is disabled on this node.',
-        request: 'Global sharing active. Teammate lease requests require approval.',
+        off: 'Teammates can reach only profiles with an active schedule.',
+        request: 'Global sharing active. Teammate lease requests require approval, except for profiles set to Auto Approve.',
         auto: 'Global sharing active. Teammate lease requests are granted automatically.',
       };
       toast({
@@ -1193,14 +1193,14 @@ export function NetworkView({ profiles = [] }: NetworkViewProps) {
                 value: 'off',
                 label: 'Off',
                 dotColor: effectiveGlobalMode === 'off' ? 'bg-[#999999]' : 'bg-[#555555]',
-                title: 'Global sharing is OFF — node is private and unreachable by teammates',
+                title: 'Global sharing is OFF — teammates can reach only profiles with an active schedule',
               },
               {
                 value: 'request',
                 label: 'Request',
                 dotColor: effectiveGlobalMode === 'request' ? 'bg-[#52a8ff]' : 'bg-[#555555]',
                 activeClassName: 'bg-[#142334] text-[#52a8ff] border-[#1f4068]',
-                title: 'Global sharing is in Request mode — teammate lease requests require manual approval',
+                title: 'Global sharing is in Request mode — teammate lease requests require manual approval, except for profiles set to Auto Approve',
               },
               {
                 value: 'auto',
@@ -2493,7 +2493,7 @@ export function NetworkView({ profiles = [] }: NetworkViewProps) {
                     </Badge>
                   </div>
                   <span className="text-xs text-muted-foreground font-mono">
-                    Revoke access instantly anytime
+                    Revoking takes effect once your teammate is online
                   </span>
                 </div>
                 <CardDescription className="text-xs text-muted-foreground pt-1">
@@ -2979,7 +2979,7 @@ export function NetworkView({ profiles = [] }: NetworkViewProps) {
                   </Badge>
                 </div>
                 <span className="text-xs text-muted-foreground font-mono">
-                  Tamper-evident mesh audit trail
+                  Sharing events on this machine
                 </span>
               </div>
 

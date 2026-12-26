@@ -126,7 +126,8 @@ func (s *ShareDB) initSchema() error {
 		created_at DATETIME NOT NULL,
 		expires_at DATETIME NOT NULL,
 		lease_id TEXT,
-		error_message TEXT
+		error_message TEXT,
+		lender_key BLOB
 	);
 
 	CREATE INDEX IF NOT EXISTS idx_requests_dir_status ON share_requests(direction, status);
@@ -145,7 +146,18 @@ func (s *ShareDB) initSchema() error {
 	CREATE INDEX IF NOT EXISTS idx_audit_timestamp ON share_audit_logs(timestamp DESC);
 	`
 
-	_, err := s.db.ExecContext(ctx, schema)
+	if _, err := s.db.ExecContext(ctx, schema); err != nil {
+		return err
+	}
+	// Databases of 0.22.3 and older have no lender_key.
+	var hasKey bool
+	if err := s.db.QueryRowContext(ctx, "SELECT COUNT(*) > 0 FROM pragma_table_info('share_requests') WHERE name = 'lender_key'").Scan(&hasKey); err != nil {
+		return err
+	}
+	if hasKey {
+		return nil
+	}
+	_, err := s.db.ExecContext(ctx, "ALTER TABLE share_requests ADD COLUMN lender_key BLOB")
 	return err
 }
 
@@ -273,8 +285,8 @@ func (s *ShareDB) SaveRequest(ctx context.Context, req ShareRequestRecord) error
 	query := `
 	INSERT INTO share_requests (
 		id, direction, peer_id, peer_ip, profile_name, agent,
-		requested_hours, status, created_at, expires_at, lease_id, error_message
-	) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		requested_hours, status, created_at, expires_at, lease_id, error_message, lender_key
+	) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 	ON CONFLICT(id) DO UPDATE SET
 		direction = excluded.direction,
 		peer_id = excluded.peer_id,
@@ -285,7 +297,8 @@ func (s *ShareDB) SaveRequest(ctx context.Context, req ShareRequestRecord) error
 		status = excluded.status,
 		expires_at = excluded.expires_at,
 		lease_id = excluded.lease_id,
-		error_message = excluded.error_message
+		error_message = excluded.error_message,
+		lender_key = excluded.lender_key
 	`
 
 	_, err := s.db.ExecContext(ctx, query,
@@ -293,7 +306,7 @@ func (s *ShareDB) SaveRequest(ctx context.Context, req ShareRequestRecord) error
 		req.RequestedHours, req.Status,
 		formatDBTime(req.CreatedAt),
 		formatDBTime(req.ExpiresAt),
-		req.LeaseID, req.ErrorMessage,
+		req.LeaseID, req.ErrorMessage, []byte(req.LenderKey),
 	)
 	return err
 }
@@ -305,7 +318,7 @@ func (s *ShareDB) GetRequest(ctx context.Context, id string) (*ShareRequestRecor
 
 	query := `
 	SELECT id, direction, peer_id, peer_ip, profile_name, agent,
-	       requested_hours, status, created_at, expires_at, lease_id, error_message
+	       requested_hours, status, created_at, expires_at, lease_id, error_message, lender_key
 	FROM share_requests
 	WHERE id = ?
 	`
@@ -321,7 +334,7 @@ func (s *ShareDB) GetRequest(ctx context.Context, id string) (*ShareRequestRecor
 
 	err := row.Scan(
 		&r.ID, &r.Direction, &r.PeerID, &r.PeerIP, &r.ProfileName, &r.Agent,
-		&r.RequestedHours, &r.Status, &created, &expires, &leaseID, &errorMsg,
+		&r.RequestedHours, &r.Status, &created, &expires, &leaseID, &errorMsg, (*[]byte)(&r.LenderKey),
 	)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {

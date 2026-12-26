@@ -669,8 +669,16 @@ func (s *Server) handlePoll(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 		}
+		// The user can have stopped sharing the profile since the approval.
+		payload, err := s.packageCredentials(resp.ProfileName, resp.Agent)
+		if err != nil {
+			http.Error(w, "failed to read credentials: "+err.Error(), http.StatusInternalServerError)
+			return
+		}
+		fresh := *resp
+		fresh.Payload = payload
 		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(resp)
+		_ = json.NewEncoder(w).Encode(fresh)
 		return
 	}
 

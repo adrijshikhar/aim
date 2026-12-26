@@ -100,9 +100,11 @@ func (p *PeerInfo) UnmarshalJSON(data []byte) error {
 			if len(v) == ed25519.PublicKeySize {
 				b := make([]byte, len(v))
 				for i, num := range v {
-					if n, ok := num.(float64); ok {
-						b[i] = byte(n)
+					n, ok := num.(float64)
+					if !ok || n != float64(byte(n)) {
+						return fmt.Errorf("the public key of peer %q is damaged", raw.HostName)
 					}
+					b[i] = byte(n)
 				}
 				p.PublicKey = ed25519.PublicKey(b)
 			}
@@ -162,6 +164,14 @@ type ShareRequestRecord struct {
 	ExpiresAt      time.Time `json:"expires_at"`
 	LeaseID        string    `json:"lease_id,omitempty"`
 	ErrorMessage   string    `json:"error_message,omitempty"`
+	// LenderKey is the key of the peer that an outgoing request went to. Only GetShareRequest returns it.
+	LenderKey ed25519.PublicKey `json:"-"`
+}
+
+// Lease describes the lease that an outgoing request asks for, so that AskLender leads to the peer that got the
+// request. Its name or address can belong to another machine by now.
+func (r *ShareRequestRecord) Lease() *LeaseMeta {
+	return &LeaseMeta{SourcePeer: r.PeerID, SourceProfile: r.ProfileName, LenderKey: r.LenderKey}
 }
 
 func (r *ShareRequestRecord) ToPendingInfo() PendingRequestInfo {

@@ -255,6 +255,9 @@ func (m *LeaseManager) InstallLease(sourcePeer, profileName string, resp *LeaseR
 	}
 
 	existingLease := filepath.Join(cleanTargetDir, ".aim-lease.json")
+	if strings.HasPrefix(localProfileName, "-") {
+		return "", fmt.Errorf("lease rejected: %q would be taken for an option on the command line", localProfileName)
+	}
 	previous := readLeaseMeta(existingLease)
 	lenderNodeID := cmp.Or(resp.LenderNodeID, sourcePeer)
 	borrowerID := resp.BorrowerID
@@ -694,7 +697,7 @@ func (m *LeaseManager) notifyLender(meta LeaseMeta) {
 		m.NotifyFn(meta.SourcePeer, meta.LeaseID)
 		return
 	}
-	peers := m.peerSource()
+	peers := PeersNow(m.peerSource())
 	m.notices.Go(func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
 		defer cancel()

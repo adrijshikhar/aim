@@ -188,7 +188,7 @@ func (s *ShareStore) DeletePeer(target string) error {
 		named := func(p PeerInfo) bool { return p.addedAs(target) }
 		if !slices.ContainsFunc(peers, named) {
 			named = func(p PeerInfo) bool {
-				return peerMatchesIdentifier(p, target) ||
+				return peerMatchesIdentifier(p, target) || peerMatchesIdentifier(p, host) ||
 					host != "" && strings.EqualFold(stripPortAndZone(p.VPNIP), host)
 			}
 		}

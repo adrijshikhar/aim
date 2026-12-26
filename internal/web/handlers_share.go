@@ -135,6 +135,7 @@ func leaseEnded(ctx context.Context, peers share.PeerSource, lease *share.LeaseM
 	if _, key := lease.Lender(peers); key == nil {
 		return false
 	}
+	peers = share.PeersNow(peers)
 	client := share.NewClient(4319, peers)
 	status, _, err := share.AskLender(ctx, peers, lease, leaseCheckTimeout, func(ctx context.Context, address string) (*share.LeaseStatusResponse, error) {
 		return client.CheckLeaseStatus(ctx, address, lease.LeaseID)
@@ -514,17 +515,18 @@ func (s *Server) handleRequestShareLease(w http.ResponseWriter, r *http.Request)
 	}
 
 	store := s.getShareStore()
+	peers := share.PeersNow(store)
 	// The host name is what the peer calls itself. When it does not lead to the peer that was selected, because
 	// another one is saved under that name, the peer goes by its address.
 	if req.PublicKey != "" {
 		key, _ := hex.DecodeString(req.PublicKey)
-		if req.Peer = share.PeerWithKey(store, key, req.Peer); req.Peer == "" {
+		if req.Peer = share.PeerWithKey(peers, key, req.Peer); req.Peer == "" {
 			writeJSONError(w, http.StatusConflict, "the selected teammate is no longer saved with that key; refresh the list and select them again")
 			return
 		}
 	}
-	client := share.NewClient(4319, store)
-	resp, targetHost, err := share.AskPeer(r.Context(), store, req.Peer, 5*time.Second, func(ctx context.Context, address string) (*share.LeaseResponse, error) {
+	client := share.NewClient(4319, peers)
+	resp, targetHost, err := share.AskPeer(r.Context(), peers, req.Peer, 5*time.Second, func(ctx context.Context, address string) (*share.LeaseResponse, error) {
 		return client.RequestLease(ctx, address, req.Profile, req.Agent, req.Hours)
 	})
 	if err != nil {
@@ -543,7 +545,9 @@ func (s *Server) handleRequestShareLease(w http.ResponseWriter, r *http.Request)
 
 	if resp.Status != "approved" {
 		if resp.RequestID != "" {
+			_, lenderKey := share.KnownPeer(peers, req.Peer)
 			_ = store.SaveShareRequest(share.ShareRequestRecord{
+				LenderKey:      lenderKey,
 				ID:             resp.RequestID,
 				Direction:      "outgoing",
 				PeerID:         req.Peer,
@@ -919,11 +923,9 @@ func (s *Server) handleCancelShareRequest(w http.ResponseWriter, r *http.Request
 	actor := "local"
 	profile := ""
 	agent := ""
-	lender := ""
 	if rec != nil {
 		profile = rec.ProfileName
 		agent = rec.Agent
-		lender = rec.PeerID
 	}
 
 	_ = store.AppendAudit(share.AuditEntry{
@@ -936,12 +938,12 @@ func (s *Server) handleCancelShareRequest(w http.ResponseWriter, r *http.Request
 
 	// Forward cancellation to remote peer synchronously so failures are not hidden
 	var remoteErr error
-	if lender != "" {
-		client := share.NewClient(4319, store)
+	if rec != nil && rec.PeerID != "" {
+		peers := share.PeersNow(store)
+		client := share.NewClient(4319, peers)
 		ctxCancel, cancelCtx := context.WithTimeout(r.Context(), 5*time.Second)
 		defer cancelCtx()
-		// By name and not by the address that answered then, which can belong to another machine by now.
-		_, _, remoteErr = share.AskPeer(ctxCancel, store, lender, 3*time.Second, func(ctx context.Context, address string) (struct{}, error) {
+		_, _, remoteErr = share.AskLender(ctxCancel, peers, rec.Lease(), 3*time.Second, func(ctx context.Context, address string) (struct{}, error) {
 			return struct{}{}, client.CancelLeaseRequest(ctx, address, req.RequestID)
 		})
 	}
@@ -1007,12 +1009,12 @@ func (s *Server) handlePollShareRequest(w http.ResponseWriter, r *http.Request) 
 	}
 
 	// Poll remote host
-	client := share.NewClient(4319, store)
+	peers := share.PeersNow(store)
+	client := share.NewClient(4319, peers)
 	ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
 	defer cancel()
 
-	// By name and not by the address that answered then, which can belong to another machine by now.
-	resp, _, err := share.AskPeer(ctx, store, rec.PeerID, 3*time.Second, func(ctx context.Context, address string) (*share.LeaseResponse, error) {
+	resp, _, err := share.AskLender(ctx, peers, rec.Lease(), 3*time.Second, func(ctx context.Context, address string) (*share.LeaseResponse, error) {
 		return client.PollLease(ctx, address, req.RequestID)
 	})
 	if err != nil {

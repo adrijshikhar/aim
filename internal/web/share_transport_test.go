@@ -302,6 +302,32 @@ func TestHandlePollShareRequest_AsksThePeerAndNotItsOldAddress(t *testing.T) {
 	}
 }
 
+// Whoever is saved under the lender's name by now must not learn the request ID: it is enough to collect the login.
+func TestPendingRequest_StaysWithTheLenderItWentTo(t *testing.T) {
+	impostor, impostorStore, address := serveNode(t, "alice")
+	srv, store := newTestShareWebServer(t)
+	if err := store.SavePeer(share.PeerInfo{ID: "alice", HostName: "alice", VPNIP: address, PublicKey: impostor.PublicKey()}); err != nil {
+		t.Fatal(err)
+	}
+	rec := share.ShareRequestRecord{ID: "req-1", Direction: "outgoing", PeerID: "alice", ProfileName: "work", Agent: "codex", Status: "pending", CreatedAt: time.Now(), ExpiresAt: time.Now().Add(time.Hour), LenderKey: newPeerKey(t)}
+	incoming := rec
+	incoming.Direction = "incoming"
+	if err := errors.Join(store.SaveShareRequest(rec), impostorStore.SaveShareRequest(incoming)); err != nil {
+		t.Fatal(err)
+	}
+	const body = `{"request_id":"req-1"}`
+	w := httptest.NewRecorder()
+	srv.handlePollShareRequest(w, httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/api/share/request/poll", strings.NewReader(body)))
+	if w.Code != http.StatusBadGateway || !strings.Contains(w.Body.String(), "another identity key") {
+		t.Errorf("poll: got %d: %s", w.Code, w.Body)
+	}
+	w = httptest.NewRecorder()
+	srv.handleCancelShareRequest(w, httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/api/share/request/cancel", strings.NewReader(body)))
+	if got, err := impostorStore.GetShareRequest("req-1"); err != nil || got.Status != "pending" || !strings.Contains(w.Body.String(), "another identity key") {
+		t.Errorf("cancel reached the other machine: %+v, %v, %s", got, err, w.Body)
+	}
+}
+
 // A granted lease ends when its borrower says so. A machine that took over the address knows nothing of the lease.
 func TestRefreshGrantedLeases_AsksOnlyTheBorrower(t *testing.T) {
 	node, _, address := serveNode(t, "node")

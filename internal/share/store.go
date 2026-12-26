@@ -68,80 +68,89 @@ func (s *ShareStore) EnableProfileFor(profileName, agent string, autoApprove boo
 
 // enableProfile saves shared as enabled. What it does not set, by a nil Agents or no MaxLeaseTTL, keeps its saved value.
 func (s *ShareStore) enableProfile(shared SharedProfileConfig) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	configs := s.loadSharesLocked()
-	index := slices.IndexFunc(configs, func(c SharedProfileConfig) bool { return c.Name == shared.Name })
-	if index >= 0 {
+	return s.updateShares(func(configs []SharedProfileConfig) []SharedProfileConfig {
+		shared.Enabled = true
+		index := slices.IndexFunc(configs, func(c SharedProfileConfig) bool { return c.Name == shared.Name })
+		if index < 0 {
+			shared.MaxLeaseTTL = leaseTTL(shared.MaxLeaseTTL)
+			return append(configs, shared)
+		}
 		saved := configs[index]
 		if shared.Agents == nil {
 			shared.Agent, shared.Agents = cmp.Or(saved.Agent, shared.Agent), saved.Agents
 		}
-		if shared.MaxLeaseTTL <= 0 {
-			shared.MaxLeaseTTL = saved.MaxLeaseTTL
-		}
-	}
-	if shared.MaxLeaseTTL <= 0 {
-		shared.MaxLeaseTTL = 4 * time.Hour
-	}
-	shared.Enabled = true
-	if index < 0 {
-		return s.saveSharesLocked(append(configs, shared))
-	}
-	updated := slices.Clone(configs)
-	updated[index] = shared
-	return s.saveSharesLocked(updated)
+		shared.MaxLeaseTTL = leaseTTL(shared.MaxLeaseTTL, saved.MaxLeaseTTL)
+		updated := slices.Clone(configs)
+		updated[index] = shared
+		return updated
+	})
 }
 
 // RegisterProfile records or updates profile sharing settings without forcibly enabling it if it was disabled.
 func (s *ShareStore) RegisterProfile(profileName, agent string, enabled bool, autoApprove bool, ttl time.Duration) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	configs := s.loadSharesLocked()
-	found := false
-	for i := range configs {
-		if configs[i].Name == profileName {
-			configs[i].Agent = agent
-			configs[i].AutoApprove = autoApprove
-			if ttl > 0 {
-				configs[i].MaxLeaseTTL = ttl
-			} else if configs[i].MaxLeaseTTL <= 0 {
-				configs[i].MaxLeaseTTL = 4 * time.Hour
-			}
-			found = true
-			break
+	return s.updateShares(func(configs []SharedProfileConfig) []SharedProfileConfig {
+		index := slices.IndexFunc(configs, func(c SharedProfileConfig) bool { return c.Name == profileName })
+		if index < 0 {
+			return append(configs, SharedProfileConfig{
+				Name:        profileName,
+				Agent:       agent,
+				AutoApprove: autoApprove,
+				MaxLeaseTTL: leaseTTL(ttl),
+				Enabled:     enabled,
+			})
 		}
-	}
-	if !found {
-		effTTL := ttl
-		if effTTL <= 0 {
-			effTTL = 4 * time.Hour
+		saved := configs[index]
+		if len(saved.Agents) == 0 || slices.Contains(saved.Agents, agent) {
+			saved.Agent = agent
 		}
-		configs = append(configs, SharedProfileConfig{
-			Name:        profileName,
-			Agent:       agent,
-			AutoApprove: autoApprove,
-			MaxLeaseTTL: effTTL,
-			Enabled:     enabled,
-		})
-	}
-	return s.saveSharesLocked(configs)
+		saved.AutoApprove = autoApprove
+		saved.MaxLeaseTTL = leaseTTL(ttl, saved.MaxLeaseTTL)
+		updated := slices.Clone(configs)
+		updated[index] = saved
+		return updated
+	})
 }
 
-func (s *ShareStore) DisableProfile(profileName string) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	configs := s.loadSharesLocked()
-	filtered := make([]SharedProfileConfig, 0, len(configs))
-	for _, c := range configs {
-		if c.Name != profileName {
-			filtered = append(filtered, c)
+// leaseTTL returns the first of ttls that is a duration, or the default.
+func leaseTTL(ttls ...time.Duration) time.Duration {
+	for _, ttl := range ttls {
+		if ttl > 0 {
+			return ttl
 		}
 	}
-	return s.saveSharesLocked(filtered)
+	return 4 * time.Hour
+}
+
+// DisableProfile stops sharing a profile and forgets its settings, a limit to one agent included.
+func (s *ShareStore) DisableProfile(profileName string) error {
+	return s.updateShares(func(configs []SharedProfileConfig) []SharedProfileConfig {
+		return slices.DeleteFunc(slices.Clone(configs), func(c SharedProfileConfig) bool { return c.Name == profileName })
+	})
+}
+
+// updateShares replaces the saved settings by what change makes of them. The file lock keeps a command and the
+// dashboard from undoing each other's changes, and settings that cannot be read are not replaced: a limit to one agent
+// would be lost with them.
+func (s *ShareStore) updateShares(change func([]SharedProfileConfig) []SharedProfileConfig) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	lock, err := merge.LockExclusive(s.shareFile+".lock", storeLockTimeout)
+	if err != nil {
+		return fmt.Errorf("lock the sharing settings: %w", err)
+	}
+	defer func() { _ = lock.Unlock() }()
+
+	var configs []SharedProfileConfig
+	data, err := os.ReadFile(s.shareFile)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("read the sharing settings: %w", err)
+	}
+	if len(data) > 0 {
+		if err := json.Unmarshal(data, &configs); err != nil {
+			return fmt.Errorf("%s is damaged, so the sharing settings were not changed; repair or remove it: %w", s.shareFile, err)
+		}
+	}
+	return s.saveSharesLocked(change(configs))
 }
 
 func (s *ShareStore) GetSharedProfiles() []SharedProfileConfig {

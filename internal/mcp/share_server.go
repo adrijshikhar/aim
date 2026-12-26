@@ -46,13 +46,14 @@ func (s *ShareMCPServer) SetClient(c *share.Client) {
 	s.client = c
 }
 
-func (s *ShareMCPServer) getClient() *share.Client {
+// getClient returns a client that trusts peers. Give it a list that does not change while it polls; see share.PeersNow.
+func (s *ShareMCPServer) getClient(peers share.PeerSource) *share.Client {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.client != nil {
 		return s.client
 	}
-	return share.NewClient(4319, share.PeersNow(share.PeersIn(s.getAimDir())))
+	return share.NewClient(4319, peers)
 }
 
 func (s *ShareMCPServer) getProfileName() string {
@@ -439,9 +440,9 @@ func (s *ShareMCPServer) callRequestLease(ctx context.Context, id any, rawArgs j
 		}
 	}
 
-	client := s.getClient()
 	aimDir := s.getAimDir()
-	peers := share.PeersIn(aimDir)
+	peers := share.PeersNow(share.PeersIn(aimDir))
+	client := s.getClient(peers)
 
 	agentName := meta.Agent
 	if agentName == "" && len(meta.Agents) > 0 {

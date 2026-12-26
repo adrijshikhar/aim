@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/ed25519"
 	"encoding/json"
+	"fmt"
 	"maps"
 	"net/http"
 	"net/http/httptest"
@@ -11,6 +12,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -112,7 +114,7 @@ func TestPackage_KeychainLoginThatIsNotToBeLent(t *testing.T) {
 	if err := profile.MarkAgentLoggedOut(filepath.Join(profilesDir, "out"), "claude"); err != nil {
 		t.Fatal(err)
 	}
-	for _, name := range []string{"linked", "out"} {
+	for _, name := range []string{"linked", "out", "deleted"} {
 		if payload, err := PackageProfileCredentials(profilesDir, name, "claude"); err == nil {
 			t.Errorf("%s: lent %q", name, slices.Collect(maps.Keys(payload.Files)))
 		}
@@ -259,8 +261,79 @@ func TestEnableProfileFor_RefusesAnUnknownAgent(t *testing.T) {
 	}
 }
 
-// The daemon forgets the approved lease when it restarts and then packages the login again.
-func TestHandlePoll_SaysWhenTheLoginIsGone(t *testing.T) {
+// The dashboard and a command change the settings from two processes.
+func TestShareSettings_ChangesFromTwoStoresKeepTheLimit(t *testing.T) {
+	dir := t.TempDir()
+	stores := []*ShareStore{NewStore(dir), NewStore(dir)}
+	for _, s := range stores {
+		t.Cleanup(func() { _ = s.Close() })
+	}
+	if err := stores[0].EnableProfileFor("work", "codex", false, time.Hour); err != nil {
+		t.Fatal(err)
+	}
+	var wg sync.WaitGroup
+	for i, s := range stores {
+		wg.Go(func() {
+			for n := range 20 {
+				if err := s.EnableProfile(fmt.Sprintf("p-%d-%d", i, n), "claude", false, time.Hour); err != nil {
+					t.Error(err)
+				}
+				if err := s.RegisterProfile("work", "claude", false, n%2 == 0, time.Hour); err != nil {
+					t.Error(err)
+				}
+			}
+		})
+	}
+	wg.Wait()
+	saved := stores[0].GetAllSharedProfiles()
+	if len(saved) != 41 || saved[0].Agent != "codex" || !slices.Equal(saved[0].Agents, []string{"codex"}) {
+		t.Errorf("%d profiles are left, the first as %+v", len(saved), saved[0])
+	}
+}
+
+func TestShareSettings_DamagedFileIsNotReplaced(t *testing.T) {
+	store := newPeerStore(t)
+	damaged := []byte(`[{"name":"work","agents":["codex"]`)
+	if err := os.WriteFile(store.shareFile, damaged, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.EnableProfile("work", "claude", true, time.Hour); err == nil {
+		t.Error("the change went through")
+	}
+	if left, err := os.ReadFile(store.shareFile); err != nil || string(left) != string(damaged) {
+		t.Errorf("the file is now %s, %v", left, err)
+	}
+}
+
+func TestShareRequest_KeepsTheLenderKeyAlsoInADatabaseOfAnOlderVersion(t *testing.T) {
+	store := newPeerStore(t)
+	if _, err := store.db.db.ExecContext(t.Context(), "ALTER TABLE share_requests DROP COLUMN lender_key"); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.db.initSchema(); err != nil {
+		t.Fatal(err)
+	}
+	key, _ := newKey(t)
+	for id, want := range map[string]ed25519.PublicKey{"with": key, "without": nil} {
+		if err := store.SaveShareRequest(ShareRequestRecord{ID: id, Direction: "outgoing", PeerID: "alice", LenderKey: want}); err != nil {
+			t.Fatal(err)
+		}
+		if rec, err := store.GetShareRequest(id); err != nil || rec == nil || !rec.LenderKey.Equal(want) {
+			t.Errorf("%s: got %+v, %v", id, rec, err)
+		}
+	}
+}
+
+func TestInstallLease_RefusesANameThatReadsLikeAnOption(t *testing.T) {
+	mgr, _ := setupTestLeaseManager(t)
+	_, err := installTestLease(mgr, "-x", "work", leaseWith("ls-1", "claude", nil, map[string]string{".claude/.credentials.json": claudeSignIn}))
+	if err == nil || !strings.Contains(err.Error(), "option") {
+		t.Errorf("error = %v", err)
+	}
+}
+
+// The user can stop sharing between the approval and the poll that collects the lease.
+func TestHandlePoll_LendsNothingOnceSharingStopped(t *testing.T) {
 	mockKeychain(t, "")
 	srv, store := newLenderNode(t, false)
 	resp := requestFrom(t, srv, `{"requester_id":"borrower","profile_name":"work","agent":"claude","requested_hours":2}`)
@@ -270,13 +343,14 @@ func TestHandlePoll_SaysWhenTheLoginIsGone(t *testing.T) {
 	if err := store.DisableProfile("work"); err != nil {
 		t.Fatal(err)
 	}
-	restarted := NewServer(store, srv.profilesDir, "lender-node", 0)
-	req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/api/share/request/poll?request_id="+resp.RequestID, nil)
-	req.RemoteAddr, req.Host = "127.0.0.1:50000", "localhost:4319"
-	w := httptest.NewRecorder()
-	restarted.handlePoll(w, req)
-	if w.Code == http.StatusOK || strings.Contains(w.Body.String(), `"approved"`) {
-		t.Errorf("got %d: %s, want an error", w.Code, w.Body)
+	for name, node := range map[string]*Server{"running": srv, "restarted": NewServer(store, srv.profilesDir, "lender-node", 0)} {
+		req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/api/share/poll?request_id="+resp.RequestID, nil)
+		req.RemoteAddr, req.Host = "127.0.0.1:50000", "localhost:4319"
+		w := httptest.NewRecorder()
+		node.handlePoll(w, req)
+		if w.Code != http.StatusInternalServerError || !strings.Contains(w.Body.String(), `profile "work" is not shared`) {
+			t.Errorf("%s: got %d: %s, want an error", name, w.Code, w.Body)
+		}
 	}
 }
 

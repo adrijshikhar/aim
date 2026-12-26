@@ -72,7 +72,7 @@ func peerAddresses(peers PeerSource, name string) []string {
 	peer, err := pinnedPeer(peers, name)
 	// Without a saved key there is one address at most to ask, and the error about it should show the user's own words.
 	otherPort := func(a string) bool { return hasPort(a) && normalizePeerName(a) == normalizePeerName(name) }
-	if err != nil || strings.Contains(name, ":") || peer.addedAs(name) && !slices.ContainsFunc(peer.Addresses, otherPort) {
+	if err != nil || hasPort(name) || peer.addedAs(name) && !slices.ContainsFunc(peer.Addresses, otherPort) {
 		add(name)
 	}
 	belongsToPeer := func(address string) bool {

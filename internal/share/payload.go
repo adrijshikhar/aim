@@ -99,6 +99,7 @@ func sanitizePayloadFile(rel string, data []byte) ([]byte, error) {
 	if !known {
 		return nil, fmt.Errorf("%s is not a file that can be lent", rel)
 	}
+	data = bytes.TrimPrefix(data, []byte("\ufeff")) // a byte order mark would make an object look like a plain token
 	if rule.withheld || len(bytes.TrimSpace(data)) == 0 {
 		return nil, nil
 	}
@@ -139,6 +140,12 @@ func keepKeys(data []byte, rule payloadRule) ([]byte, error) {
 		} else if kept[rule.nested], err = json.Marshal(pickKeys(inner, rule.keys)); err != nil {
 			return nil, err
 		}
+		// Where both levels set a field, the adapter uses the inner one, so the outer one can be another login.
+		for key := range inner {
+			if key != rule.nested && jsonString(inner[key]) != "" {
+				delete(kept, key)
+			}
+		}
 	}
 	if rule.agent == agentCodex {
 		keepOneCodexLogin(kept)
@@ -163,6 +170,9 @@ func pickKeys(all map[string]json.RawMessage, keys []string) map[string]json.Raw
 // side, and either next to Bedrock keys. Codex goes by auth_mode, and without one an API key wins.
 func keepOneCodexLogin(auth map[string]json.RawMessage) {
 	mode := jsonString(auth["auth_mode"])
+	if raw := bytes.TrimSpace(auth["auth_mode"]); mode == "" && len(raw) > 0 && !bytes.Equal(raw, []byte("null")) {
+		mode = "invalid" // no text, so not the same as absent
+	}
 	usesKey := mode == "apikey" || mode == "" && jsonString(auth[codexAPIKey]) != ""
 	usesTokens := mode == "chatgpt" || mode == "chatgptAuthTokens" || mode == "" && !usesKey
 	if !usesKey && mode != "" {
@@ -298,12 +308,12 @@ func packageAgents(profilesDir, profileName string, agents []string) (*SharePayl
 		return nil, err
 	}
 	profDir := filepath.Join(profilesDir, profileName)
-	// Checked once more for every file, but the Keychain would answer for a linked profile too.
-	if root, err := openRealRoot(profDir); err == nil {
-		_ = root.Close()
-	} else if !errors.Is(err, os.ErrNotExist) {
+	// Checked once more for every file, but the Keychain would answer for a linked or deleted profile too.
+	root, err := openRealRoot(profDir)
+	if err != nil {
 		return nil, fmt.Errorf("profile %q is not lent: %w", profileName, err)
 	}
+	_ = root.Close()
 
 	files := make(map[string]string)
 	for _, agent := range agents {
@@ -408,6 +418,10 @@ func (s *Server) populateProfileAgents(p *SharedProfileConfig) {
 	if s.profilesDir == "" {
 		return
 	}
+	if profile.ValidateProfileName(p.Name) != nil {
+		p.Agents = nil
+		return
+	}
 	offered := p.Agents
 	if len(offered) == 0 {
 		offered = lendableAgents
@@ -436,7 +450,7 @@ func (s *Server) advertise(p *SharedProfileConfig) {
 // hasLendableLogin reports whether the profile looks signed in to agent. On macOS the Claude login can be in the
 // Keychain alone; the account in the Claude config is then the sign of it that a file shows.
 func hasLendableLogin(profDir, agent string) bool {
-	if agent == agentClaude && profile.UsesClaudeKeychain() && hasClaudeAccount(profDir) {
+	if agent == agentClaude && profile.UsesClaudeKeychain() && !profile.IsAgentLoggedOut(profDir, agentClaude) && hasClaudeAccount(profDir) {
 		return true
 	}
 	for rel, rule := range payloadRules {

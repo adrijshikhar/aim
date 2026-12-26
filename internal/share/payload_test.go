@@ -641,6 +641,9 @@ func TestSanitizePayloadFile_KeepsOnlyUsableLogins(t *testing.T) {
 		{"codex signed out", codexCredentialsFile, `{"OPENAI_API_KEY":null,"tokens":null}`, ""},
 		{"codex Bedrock keys", codexCredentialsFile, `{"auth_mode":"bedrockApiKey","bedrock_api_key":{"api_key":"PLANTED"}}`, ""},
 		{"codex Bedrock keys beside an earlier login", codexCredentialsFile, `{"auth_mode":"bedrockApiKey","OPENAI_API_KEY":"PLANTED","tokens":{"refresh_token":"PLANTED"}}`, ""},
+		{"codex mode that is no text", codexCredentialsFile, `{"auth_mode":1,"OPENAI_API_KEY":"PLANTED","tokens":{"refresh_token":"PLANTED"}}`, ""},
+		{"agy login beside the one in use", ".gemini/antigravity-cli/antigravity-oauth-token", `{"token":{"access_token":"a","refresh_token":"r"},"access_token":"PLANTED","refresh_token":"PLANTED"}`, `{"token":{"access_token":"a","refresh_token":"r"}}`},
+		{"agy login split over both levels", ".gemini/antigravity-cli/antigravity-oauth-token", `{"token":{"access_token":"a"},"access_token":"PLANTED","refresh_token":"r"}`, `{"refresh_token":"r","token":{"access_token":"a"}}`},
 		{"codex token that is no string", codexCredentialsFile, `{"tokens":{"access_token":{}}}`, ""},
 		{"agy flat token", agyFile, `{"access_token":"a","expiry":"2030-01-01T00:00:00Z"}`, `{"access_token":"a","expiry":"2030-01-01T00:00:00Z"}`},
 		{"agy without a token", agyFile, `{"token":{"token_type":"Bearer"}}`, ""},
@@ -649,6 +652,7 @@ func TestSanitizePayloadFile_KeepsOnlyUsableLogins(t *testing.T) {
 		{"agy token with a client secret", agyFile, `{"token":{"access_token":"a","client_secret":"PLANTED"}}`, `{"token":{"access_token":"a"}}`},
 		{"agy token that is no object", agyFile, `{"token":"PLANTED","access_token":"a"}`, `{"access_token":"a"}`},
 		{"gemini object with a client secret", ".gemini/gemini-oauth-token", `{"access_token":"a","expiry_date":1,"client_secret":"PLANTED"}`, `{"access_token":"a","expiry_date":1}`},
+		{"gemini object after a byte order mark", ".gemini/gemini-oauth-token", "\ufeff" + `{"access_token":"a","client_secret":"PLANTED"}`, `{"access_token":"a"}`},
 		{"gemini object without a token", ".gemini/gemini-oauth-token", `{"scope":"x"}`, ""},
 	}
 	for _, tt := range tests {

@@ -113,11 +113,6 @@ func newShareEnableCmd(pm *profile.ProfileManager) *cobra.Command {
 			}
 			store := share.NewStore(shareBaseDir(pm))
 			defer func() { _ = store.Close() }()
-			if store.GetGlobalMode() == "off" {
-				_ = store.SetGlobalMode("request")
-				fmt.Fprintf(cmd.OutOrStdout(), "%s Global sharing mode set to 'request' (required to share profiles)\n",
-					lipgloss.NewStyle().Foreground(tui.StatusGreen).Render("✔"))
-			}
 			enable := store.EnableProfile
 			if cmd.Flags().Changed("agent") {
 				enable = store.EnableProfileFor
@@ -125,10 +120,17 @@ func newShareEnableCmd(pm *profile.ProfileManager) *cobra.Command {
 			if err := enable(profName, agent, autoApprove, ttl); err != nil {
 				return err
 			}
+			if store.GetGlobalMode() == "off" {
+				_ = store.SetGlobalMode("request")
+				_, _ = fmt.Fprintf(cmd.OutOrStdout(), "%s Global sharing mode set to 'request' (required to share profiles)\n",
+					lipgloss.NewStyle().Foreground(tui.StatusGreen).Render("✔"))
+			}
 			for _, p := range store.GetAllSharedProfiles() {
-				if p.Name == profName && len(p.Agents) == 0 {
+				switch {
+				case p.Name != profName || p.Agent == "all":
+				case len(p.Agents) == 0:
 					agent = "all, " + p.Agent + " by default"
-				} else if p.Name == profName {
+				default:
 					agent = strings.Join(p.Agents, ",") + " only"
 				}
 			}
@@ -139,7 +141,7 @@ func newShareEnableCmd(pm *profile.ProfileManager) *cobra.Command {
 			return nil
 		},
 	}
-	cmd.Flags().StringVarP(&agent, "agent", "a", "claude", "Share this agent alone (claude, codex, gemini, agy), or all; without the flag, every agent the profile is signed in to")
+	cmd.Flags().StringVarP(&agent, "agent", "a", "claude", "Share this agent alone (claude, codex, gemini, agy), or all to lift that limit; without the flag, a limit set before stays, and else every agent the profile is signed in to is shared")
 	cmd.Flags().BoolVar(&autoApprove, "auto-approve", false, "Automatically approve lease requests")
 	cmd.Flags().BoolVar(&autoApprove, "auto", false, "Alias for --auto-approve")
 	cmd.Flags().StringVar(&ttlStr, "ttl", "4h", "Maximum lease duration")
@@ -246,8 +248,9 @@ func newShareRequestCmd(pm *profile.ProfileManager) *cobra.Command {
 
 			store := share.NewStore(shareBaseDir(pm))
 			defer func() { _ = store.Close() }()
-			client := share.NewClient(4319, share.PeersNow(store))
-			resp, targetHost, err := share.AskPeer(cmd.Context(), store, peer, 5*time.Second, func(ctx context.Context, address string) (*share.LeaseResponse, error) {
+			peers := share.PeersNow(store) // for the lookup and the connection alike
+			client := share.NewClient(4319, peers)
+			resp, targetHost, err := share.AskPeer(cmd.Context(), peers, peer, 5*time.Second, func(ctx context.Context, address string) (*share.LeaseResponse, error) {
 				return client.RequestLease(ctx, address, profileName, agent, hours)
 			})
 			if err != nil {
@@ -374,11 +377,12 @@ func newShareRenewCmd(pm *profile.ProfileManager) *cobra.Command {
 			defer func() {
 				_ = store.Close()
 			}()
-			client := share.NewClient(4319, share.PeersNow(store))
+			peers := share.PeersNow(store) // for the lookup and the connection alike
+			client := share.NewClient(4319, peers)
 			// The renewal asks for the agent that was lent, so that no other login comes in its place.
 			lease := cmp.Or(meta, &share.LeaseMeta{SourcePeer: peer, SourceProfile: profileName})
 			agent := cmp.Or(lease.Agent, lease.RunAgent(), "all")
-			resp, targetHost, err := share.AskLender(cmd.Context(), store, lease, 5*time.Second, func(ctx context.Context, address string) (*share.LeaseResponse, error) {
+			resp, targetHost, err := share.AskLender(cmd.Context(), peers, lease, 5*time.Second, func(ctx context.Context, address string) (*share.LeaseResponse, error) {
 				return client.RequestLease(ctx, address, profileName, agent, hours)
 			})
 			if err != nil {

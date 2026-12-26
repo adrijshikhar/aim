@@ -264,7 +264,7 @@ Debug logging is **off by default**. You can enable it via any of the following 
 
 When debug mode is active:
 - **Console Output**: Color-coded, timestamped trace messages are streamed directly to `os.Stderr` (automatically suppressed during interactive TUI sessions to prevent screen corruption).
-- **Persistent Log File**: All debug traces are appended to `aim-debug.log` with microsecond timestamps and severity levels. The file is in `~/.aim/` if that directory exists, else in the state directory (`$AIM_STATE_DIR`, or `$XDG_STATE_HOME/aim`).
+- **Persistent Log File**: All debug traces are appended to `aim-debug.log` with millisecond timestamps and severity levels. The file is in `$AIM_HOME` if that is set, or in `~/.aim/` if that directory exists, else in the state directory (`$AIM_STATE_DIR`, or `$XDG_STATE_HOME/aim`).
 
 ---
 

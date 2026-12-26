@@ -238,7 +238,7 @@ func executeRunWithOptions(ctx context.Context, reg *agents.Registry, pm *profil
 		leaseFile := filepath.Join(candidateDir, ".aim-lease.json")
 		if _, err := os.Stat(leaseFile); os.IsNotExist(err) {
 			logger.Debug("[run] Leased profile %q not found locally, attempting auto-lease from %s...", profileName, hostPart)
-			peers := share.PeersIn(shareBaseDir(pm))
+			peers := share.PeersNow(share.PeersIn(shareBaseDir(pm)))
 			client := getShareClient(4319, peers)
 			reqCtx, cancel := context.WithTimeout(ctx, 2*autoLeaseTimeout)
 			resp, _, reqErr := share.AskPeer(reqCtx, peers, hostPart, autoLeaseTimeout, func(ctx context.Context, address string) (*share.LeaseResponse, error) {
@@ -284,7 +284,7 @@ func executeRunWithOptions(ctx context.Context, reg *agents.Registry, pm *profil
 		// Active verification with peer host if connected
 		meta, metaErr := mgr.GetLeaseMeta(profileName)
 		if metaErr == nil && meta != nil && meta.LeaseID != "" {
-			peers := share.PeersIn(shareBaseDir(pm))
+			peers := share.PeersNow(share.PeersIn(shareBaseDir(pm)))
 			client := getShareClient(4319, peers)
 			checkCtx, checkCancel := context.WithTimeout(ctx, 2*startCheckTimeout)
 			// The profile name spells the peer without dots, so the lease says whom to ask.
@@ -293,7 +293,7 @@ func executeRunWithOptions(ctx context.Context, reg *agents.Registry, pm *profil
 				return client.CheckLeaseStatus(ctx, address, meta.LeaseID)
 			})
 			checkCancel()
-			if checkErr == nil && st != nil && (st.Revoked || !st.Active) {
+			if checkErr == nil && st != nil && st.LeaseID == meta.LeaseID && (st.Revoked || !st.Active) {
 				// Only the lease that was asked about: another command can have renewed it meanwhile.
 				_ = mgr.RecordLeaseHeartbeat(profileName, meta.LeaseID, false)
 				fmt.Fprintf(os.Stderr, "Error: Leased profile %q has been revoked by host %s.\n", profileName, hostPart)
@@ -748,7 +748,7 @@ func performLeaseHeartbeat(ctx context.Context, profDir, profileName string) {
 	if root := filepath.Dir(profDir); filepath.Base(root) == "profiles" {
 		baseDir = filepath.Dir(root)
 	}
-	peers := share.PeersIn(baseDir)
+	peers := share.PeersNow(share.PeersIn(baseDir))
 	client := getShareClient(4319, peers)
 	// The caller also watches for tampering, and must not wait for one address after another.
 	checkCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
