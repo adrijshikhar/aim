@@ -1004,8 +1004,8 @@ func TestLeaseSupervisor_Heartbeat(t *testing.T) {
 
 		leaseMu.Lock()
 		oldClient := newShareClient
-		newShareClient = func(port int) *share.Client {
-			c := share.NewClient(port)
+		newShareClient = func(port int, peers share.PeerSource) *share.Client {
+			c := share.NewClient(port, peers)
 			c.SetBaseURLOverride(ts.URL)
 			return c
 		}
@@ -1075,8 +1075,8 @@ func TestLeaseSupervisor_Heartbeat(t *testing.T) {
 
 		leaseMu.Lock()
 		oldClient := newShareClient
-		newShareClient = func(port int) *share.Client {
-			c := share.NewClient(port)
+		newShareClient = func(port int, peers share.PeerSource) *share.Client {
+			c := share.NewClient(port, peers)
 			c.SetBaseURLOverride(ts.URL)
 			return c
 		}

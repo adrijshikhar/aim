@@ -72,7 +72,7 @@ Everything managed by AIM resides in `~/.aim/` (configurable via the `AIM_HOME` 
 ```text
 ~/.aim/
 ├── config.json                 # Central profile registry & agent associations
-├── aim-debug.log               # Persistent debug trace log (when debug is enabled)
+├── aim-debug.log               # Persistent debug trace log (when debug is enabled; in the state directory if there is no ~/.aim)
 ├── cache/
 │   └── usage_cache.json        # 3-minute TTL quota and rate-limit cache
 ├── shared/
@@ -126,7 +126,7 @@ Everything managed by AIM resides in `~/.aim/` (configurable via the `AIM_HOME` 
 - **`default_profile`**: Default profile activated when none is specified.
 - **`auto_update`**: Update check and install policy (`"prompt"`, `"notify"`, `"auto"`, `"off"`, default: `"prompt"`). Can also be overridden via `AIM_AUTO_UPDATE`.
 - **`telemetry`**: Anonymous usage metrics opt-in/opt-out (`true` / `false` or `"on"` / `"off"`, default: `true`). Can also be configured via `aim config set telemetry off`, `DO_NOT_TRACK=1`, or `AIM_TELEMETRY_DISABLED=1`.
-- **`debug`**: Enable verbose debug logging to stderr and `~/.aim/aim-debug.log` (`true` / `false`, default: `false`). Can also be toggled via `AIM_DEBUG=1` or `--debug`.
+- **`debug`**: Enable verbose debug logging to stderr and `aim-debug.log` (`true` / `false`, default: `false`). Can also be toggled via `AIM_DEBUG=1` or `--debug`.
 - **`custom_bridged_paths`**: Additional host paths to bridge into every profile sandbox. Top-level dotfiles are already bridged, so this is for paths outside that scan, such as `Library/Application Support/<tool>`. Paths that escape the home or name agent state (`.aim`, `.claude`, `.claude.json*`, `.codex`, `.gemini`) are refused.
   A non-empty profile copy of a bridged path is kept as an override, so the host's is silently not used; `aim doctor` flags each such copy (and any link pointing elsewhere) with the `rm -rf` that restores sharing — it never deletes anything itself.
 - **`custom_ignored_keychains`**: List of additional macOS Keychain service names to scrub before and after agent execution to maintain strict profile isolation.
@@ -190,9 +190,9 @@ Launching `aim` without arguments opens the terminal user interface built with C
 - **Profile Navigation**: Use `↑` / `↓` (`k` / `j`) to browse configured profiles.
 - **Agent Tabs**: Use `Tab` / `Shift+Tab` or numbers `[1]`, `[2]`... to filter profiles by agent.
 - **Live Quota Gauges**: Color-coded capacity indicators:
-  - 🟢 **Green (`>30%`)**: Ample quota available.
-  - 🟡 **Yellow (`10%–30%`)**: Approaching threshold.
-  - 🔴 **Red (`<10%`)**: Depleted or near rate limit.
+  - 🟢 **Green (`>50%`)**: Ample quota available.
+  - 🟡 **Yellow (`15%–50%`)**: Approaching threshold.
+  - 🔴 **Red (`<15%`)**: Depleted or near rate limit.
 - **Inspector Drawer**: Selecting a profile displays 5-hour limit, weekly limit, reset countdowns, credits remaining, and cache freshness.
 - **Keybindings** (press `?` in the dashboard for the same list):
 
@@ -264,7 +264,7 @@ Debug logging is **off by default**. You can enable it via any of the following 
 
 When debug mode is active:
 - **Console Output**: Color-coded, timestamped trace messages are streamed directly to `os.Stderr` (automatically suppressed during interactive TUI sessions to prevent screen corruption).
-- **Persistent Log File**: All debug traces are appended to `~/.aim/aim-debug.log` with microsecond timestamps and severity levels.
+- **Persistent Log File**: All debug traces are appended to `aim-debug.log` with millisecond timestamps and severity levels. The file is in `$AIM_HOME` if that is set, or in `~/.aim/` if that directory exists, else in the state directory (`$AIM_STATE_DIR`, or `$XDG_STATE_HOME/aim`).
 
 ---
 
@@ -405,7 +405,7 @@ Pressing `F` in the interactive dashboard opens the feedback modal:
 ### 10.3 Panic Recovery & Sanitized Crash Bundles
 AIM registers a top-level crash recovery boundary across all command invocations. If an unexpected panic occurs:
 - The panic message and stack trace are scrubbed of personal home paths (`~`) and credentials (OAuth tokens, API keys, Bearer headers).
-- A structured crash report is written to disk at `~/.aim/reports/`.
+- The scrubbed report is written to the debug log, `aim-debug.log`. The crash message prints its full path.
 - A pre-filled GitHub issue URL (capped at 4,000 characters to prevent HTTP 414 errors) is printed to the terminal for one-click issue creation.
 
 ---

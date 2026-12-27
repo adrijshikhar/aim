@@ -1,15 +1,15 @@
 package share
 
 import (
-	"bytes"
+	"cmp"
 	"context"
-	"crypto/ed25519"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"net"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -49,90 +49,108 @@ func (s *ShareStore) DBError() error {
 	return s.dbErr
 }
 
+// EnableProfile shares a profile, or changes the settings of a shared one. The dashboard calls this for every change of
+// a setting, with the agent that it shows for the profile, so agent and limit of a profile shared before stay.
 func (s *ShareStore) EnableProfile(profileName, agent string, autoApprove bool, ttl time.Duration) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	return s.enableProfile(SharedProfileConfig{Name: profileName, Agent: agent, AutoApprove: autoApprove, MaxLeaseTTL: ttl})
+}
 
-	configs := s.loadSharesLocked()
-	found := false
-	for i := range configs {
-		if configs[i].Name == profileName {
-			configs[i].Agent = agent
-			configs[i].AutoApprove = autoApprove
-			if ttl > 0 {
-				configs[i].MaxLeaseTTL = ttl
-			} else if configs[i].MaxLeaseTTL <= 0 {
-				configs[i].MaxLeaseTTL = 4 * time.Hour
-			}
-			configs[i].Enabled = true
-			found = true
-			break
-		}
+// EnableProfileFor shares a profile for agent alone, or without a limit when agent is "all".
+func (s *ShareStore) EnableProfileFor(profileName, agent string, autoApprove bool, ttl time.Duration) error {
+	limit := []string{agent}
+	if agent == "all" {
+		limit = []string{}
+	} else if !canBeLent(agent) {
+		return fmt.Errorf("unknown agent %q: use claude, codex, gemini, agy or all", agent)
 	}
-	if !found {
-		effTTL := ttl
-		if effTTL <= 0 {
-			effTTL = 4 * time.Hour
+	return s.enableProfile(SharedProfileConfig{Name: profileName, Agent: agent, Agents: limit, AutoApprove: autoApprove, MaxLeaseTTL: ttl})
+}
+
+// enableProfile saves shared as enabled. What it does not set, by a nil Agents or no MaxLeaseTTL, keeps its saved value.
+func (s *ShareStore) enableProfile(shared SharedProfileConfig) error {
+	return s.updateShares(func(configs []SharedProfileConfig) []SharedProfileConfig {
+		shared.Enabled = true
+		index := slices.IndexFunc(configs, func(c SharedProfileConfig) bool { return c.Name == shared.Name })
+		if index < 0 {
+			shared.MaxLeaseTTL = leaseTTL(shared.MaxLeaseTTL)
+			return append(configs, shared)
 		}
-		configs = append(configs, SharedProfileConfig{
-			Name:        profileName,
-			Agent:       agent,
-			AutoApprove: autoApprove,
-			MaxLeaseTTL: effTTL,
-			Enabled:     true,
-		})
-	}
-	return s.saveSharesLocked(configs)
+		saved := configs[index]
+		if shared.Agents == nil {
+			shared.Agent, shared.Agents = cmp.Or(saved.Agent, shared.Agent), saved.Agents
+		}
+		shared.MaxLeaseTTL = leaseTTL(shared.MaxLeaseTTL, saved.MaxLeaseTTL)
+		updated := slices.Clone(configs)
+		updated[index] = shared
+		return updated
+	})
 }
 
 // RegisterProfile records or updates profile sharing settings without forcibly enabling it if it was disabled.
 func (s *ShareStore) RegisterProfile(profileName, agent string, enabled bool, autoApprove bool, ttl time.Duration) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	configs := s.loadSharesLocked()
-	found := false
-	for i := range configs {
-		if configs[i].Name == profileName {
-			configs[i].Agent = agent
-			configs[i].AutoApprove = autoApprove
-			if ttl > 0 {
-				configs[i].MaxLeaseTTL = ttl
-			} else if configs[i].MaxLeaseTTL <= 0 {
-				configs[i].MaxLeaseTTL = 4 * time.Hour
-			}
-			found = true
-			break
+	return s.updateShares(func(configs []SharedProfileConfig) []SharedProfileConfig {
+		index := slices.IndexFunc(configs, func(c SharedProfileConfig) bool { return c.Name == profileName })
+		if index < 0 {
+			return append(configs, SharedProfileConfig{
+				Name:        profileName,
+				Agent:       agent,
+				AutoApprove: autoApprove,
+				MaxLeaseTTL: leaseTTL(ttl),
+				Enabled:     enabled,
+			})
 		}
-	}
-	if !found {
-		effTTL := ttl
-		if effTTL <= 0 {
-			effTTL = 4 * time.Hour
+		saved := configs[index]
+		if len(saved.Agents) == 0 || slices.Contains(saved.Agents, agent) {
+			saved.Agent = agent
 		}
-		configs = append(configs, SharedProfileConfig{
-			Name:        profileName,
-			Agent:       agent,
-			AutoApprove: autoApprove,
-			MaxLeaseTTL: effTTL,
-			Enabled:     enabled,
-		})
-	}
-	return s.saveSharesLocked(configs)
+		saved.AutoApprove = autoApprove
+		saved.MaxLeaseTTL = leaseTTL(ttl, saved.MaxLeaseTTL)
+		updated := slices.Clone(configs)
+		updated[index] = saved
+		return updated
+	})
 }
 
-func (s *ShareStore) DisableProfile(profileName string) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	configs := s.loadSharesLocked()
-	filtered := make([]SharedProfileConfig, 0, len(configs))
-	for _, c := range configs {
-		if c.Name != profileName {
-			filtered = append(filtered, c)
+// leaseTTL returns the first of ttls that is a duration, or the default.
+func leaseTTL(ttls ...time.Duration) time.Duration {
+	for _, ttl := range ttls {
+		if ttl > 0 {
+			return ttl
 		}
 	}
-	return s.saveSharesLocked(filtered)
+	return 4 * time.Hour
+}
+
+// DisableProfile stops sharing a profile and forgets its settings, a limit to one agent included.
+func (s *ShareStore) DisableProfile(profileName string) error {
+	return s.updateShares(func(configs []SharedProfileConfig) []SharedProfileConfig {
+		return slices.DeleteFunc(slices.Clone(configs), func(c SharedProfileConfig) bool { return c.Name == profileName })
+	})
+}
+
+// updateShares replaces the saved settings by what change makes of them. The file lock keeps a command and the
+// dashboard from undoing each other's changes, and settings that cannot be read are not replaced: a limit to one agent
+// would be lost with them.
+func (s *ShareStore) updateShares(change func([]SharedProfileConfig) []SharedProfileConfig) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	lock, err := merge.LockExclusive(s.shareFile+".lock", storeLockTimeout)
+	if err != nil {
+		return fmt.Errorf("lock the sharing settings: %w", err)
+	}
+	defer func() { _ = lock.Unlock() }()
+
+	var configs []SharedProfileConfig
+	data, err := os.ReadFile(s.shareFile)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("read the sharing settings: %w", err)
+	}
+	if len(data) > 0 {
+		if err := json.Unmarshal(data, &configs); err != nil {
+			return fmt.Errorf("%s is damaged, so the sharing settings were not changed; repair or remove it: %w", s.shareFile, err)
+		}
+	}
+	return s.saveSharesLocked(change(configs))
 }
 
 func (s *ShareStore) GetSharedProfiles() []SharedProfileConfig {
@@ -189,77 +207,6 @@ func (s *ShareStore) saveSharesLocked(configs []SharedProfileConfig) error {
 	return merge.AtomicWrite(s.shareFile, data, 0o600)
 }
 
-func (s *ShareStore) SavePeer(peer PeerInfo) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	peers := s.loadPeersLocked()
-	found := false
-	peerHost := stripPortAndZone(peer.VPNIP)
-	for i := range peers {
-		match := false
-		if peer.ID != "" && peers[i].ID == peer.ID {
-			match = true
-		} else if peer.HostName != "" && strings.EqualFold(peers[i].HostName, peer.HostName) {
-			match = true
-		} else if peer.VPNIP != "" && (peers[i].VPNIP == peer.VPNIP || (peerHost != "" && strings.EqualFold(stripPortAndZone(peers[i].VPNIP), peerHost))) {
-			match = true
-		}
-		if match {
-			if len(peers[i].PublicKey) == ed25519.PublicKeySize && len(peer.PublicKey) > 0 {
-				if !bytes.Equal(peers[i].PublicKey, peer.PublicKey) {
-					return fmt.Errorf("security alert: public key for peer %s has changed (possible MITM attack)", peer.ID)
-				}
-			}
-			// If existing peer had a pinned public key but new incoming update is missing it, preserve the pinned key
-			if len(peer.PublicKey) == 0 && len(peers[i].PublicKey) == ed25519.PublicKeySize {
-				peer.PublicKey = peers[i].PublicKey
-			}
-			peers[i] = peer
-			found = true
-			break
-		}
-	}
-	if !found {
-		peers = append(peers, peer)
-	}
-
-	_ = os.MkdirAll(s.aimDir, 0o700)
-	data, err := json.MarshalIndent(peers, "", "  ")
-	if err != nil {
-		return err
-	}
-	return merge.AtomicWrite(s.peerFile, data, 0o600)
-}
-
-func (s *ShareStore) DeletePeer(target string) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	targetHost := stripPortAndZone(target)
-	peers := s.loadPeersLocked()
-	var next []PeerInfo
-	for _, p := range peers {
-		if p.VPNIP == target || p.HostName == target || p.ID == target || (targetHost != "" && strings.EqualFold(stripPortAndZone(p.VPNIP), targetHost)) {
-			continue
-		}
-		next = append(next, p)
-	}
-
-	_ = os.MkdirAll(s.aimDir, 0o700)
-	data, err := json.MarshalIndent(next, "", "  ")
-	if err != nil {
-		return err
-	}
-	return merge.AtomicWrite(s.peerFile, data, 0o600)
-}
-
-func (s *ShareStore) GetPeers() []PeerInfo {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	return s.loadPeersLocked()
-}
-
 func (s *ShareStore) GetGlobalMode() string {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
@@ -289,16 +236,6 @@ func (s *ShareStore) SetGlobalMode(mode string) error {
 		return err
 	}
 	return merge.AtomicWrite(target, data, 0o600)
-}
-
-func (s *ShareStore) loadPeersLocked() []PeerInfo {
-	data, err := os.ReadFile(s.peerFile)
-	if err != nil {
-		return []PeerInfo{}
-	}
-	peers := make([]PeerInfo, 0)
-	_ = json.Unmarshal(data, &peers)
-	return peers
 }
 
 func (s *ShareStore) SaveGrantedLease(lease GrantedLease) error {

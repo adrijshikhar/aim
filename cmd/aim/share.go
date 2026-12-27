@@ -1,9 +1,12 @@
 package main
 
 import (
+	"cmp"
 	"context"
+	"crypto/ed25519"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"os"
@@ -14,6 +17,7 @@ import (
 
 	"github.com/aim-cli/aim/internal/agents"
 	"github.com/aim-cli/aim/internal/config"
+	"github.com/aim-cli/aim/internal/logger"
 	"github.com/aim-cli/aim/internal/presenter"
 	"github.com/aim-cli/aim/internal/profile"
 	"github.com/aim-cli/aim/internal/share"
@@ -55,7 +59,7 @@ func isFatalPollError(err error) bool {
 	if err == nil {
 		return false
 	}
-	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || share.IsPeerTrustError(err) {
 		return true
 	}
 	msg := err.Error()
@@ -109,13 +113,26 @@ func newShareEnableCmd(pm *profile.ProfileManager) *cobra.Command {
 			}
 			store := share.NewStore(shareBaseDir(pm))
 			defer func() { _ = store.Close() }()
+			enable := store.EnableProfile
+			if cmd.Flags().Changed("agent") {
+				enable = store.EnableProfileFor
+			}
+			if err := enable(profName, agent, autoApprove, ttl); err != nil {
+				return err
+			}
 			if store.GetGlobalMode() == "off" {
 				_ = store.SetGlobalMode("request")
-				fmt.Fprintf(cmd.OutOrStdout(), "%s Global sharing mode set to 'request' (required to share profiles)\n",
+				_, _ = fmt.Fprintf(cmd.OutOrStdout(), "%s Global sharing mode set to 'request' (required to share profiles)\n",
 					lipgloss.NewStyle().Foreground(tui.StatusGreen).Render("✔"))
 			}
-			if err := store.EnableProfile(profName, agent, autoApprove, ttl); err != nil {
-				return err
+			for _, p := range store.GetAllSharedProfiles() {
+				switch {
+				case p.Name != profName || p.Agent == "all":
+				case len(p.Agents) == 0:
+					agent = "all, " + p.Agent + " by default"
+				default:
+					agent = strings.Join(p.Agents, ",") + " only"
+				}
 			}
 			fmt.Fprintf(cmd.OutOrStdout(), "%s Profile %s is now shared (agent=%s, auto_approve=%v, ttl=%s)\n",
 				lipgloss.NewStyle().Foreground(tui.StatusGreen).Render("✔"),
@@ -124,7 +141,7 @@ func newShareEnableCmd(pm *profile.ProfileManager) *cobra.Command {
 			return nil
 		},
 	}
-	cmd.Flags().StringVarP(&agent, "agent", "a", "claude", "Agent type (claude, codex, gemini, agy)")
+	cmd.Flags().StringVarP(&agent, "agent", "a", "claude", "Share this agent alone (claude, codex, gemini, agy), or all to lift that limit; without the flag, a limit set before stays, and else every agent the profile is signed in to is shared")
 	cmd.Flags().BoolVar(&autoApprove, "auto-approve", false, "Automatically approve lease requests")
 	cmd.Flags().BoolVar(&autoApprove, "auto", false, "Alias for --auto-approve")
 	cmd.Flags().StringVar(&ttlStr, "ttl", "4h", "Maximum lease duration")
@@ -166,6 +183,8 @@ func newShareStatusCmd(pm *profile.ProfileManager) *cobra.Command {
 					lipgloss.NewStyle().Foreground(tui.StatusYellow).Render("!"))
 			}
 
+			printOwnFingerprint(cmd.OutOrStdout(), shareBaseDir(pm))
+
 			store := share.NewStore(shareBaseDir(pm))
 			defer func() { _ = store.Close() }()
 			profs := store.GetSharedProfiles()
@@ -182,13 +201,13 @@ func newShareStatusCmd(pm *profile.ProfileManager) *cobra.Command {
 func newShareListCmd(pm *profile.ProfileManager) *cobra.Command {
 	return &cobra.Command{
 		Use:   "list",
-		Short: "Discover peers and available shared profiles",
+		Short: "List saved peers and the profiles they share",
 		RunE: func(cmd *cobra.Command, args []string) error {
 			store := share.NewStore(shareBaseDir(pm))
 			defer func() { _ = store.Close() }()
 			peers := store.GetPeers()
 			if len(peers) == 0 {
-				fmt.Fprintln(cmd.OutOrStdout(), "No peers discovered yet. Use 'aim share peer add <vpn-ip>' or ensure teammates are on the VPN.")
+				_, _ = fmt.Fprintln(cmd.OutOrStdout(), "No peers added yet. Use 'aim share peer add <ip-or-host>'.")
 				return nil
 			}
 			fmt.Fprintln(cmd.OutOrStdout(), presenter.RenderPeersTable(cmd.OutOrStdout(), peers))
@@ -229,29 +248,11 @@ func newShareRequestCmd(pm *profile.ProfileManager) *cobra.Command {
 
 			store := share.NewStore(shareBaseDir(pm))
 			defer func() { _ = store.Close() }()
-			targetHost := peer
-			for _, p := range store.GetPeers() {
-				shortHost := strings.TrimSuffix(strings.ToLower(p.HostName), ".local")
-				if strings.EqualFold(p.HostName, peer) || strings.EqualFold(shortHost, strings.ToLower(peer)) || p.VPNIP == peer {
-					if p.HostName != "" {
-						targetHost = p.HostName
-					} else {
-						targetHost = p.VPNIP
-					}
-					break
-				}
-			}
-
-			client := share.NewClient(4319)
-			reqCtx, reqCancel := context.WithTimeout(cmd.Context(), 5*time.Second)
-			resp, err := client.RequestLease(reqCtx, targetHost, profileName, agent, hours)
-			reqCancel()
-			if err != nil && !strings.Contains(targetHost, ".") {
-				// Retry with .local for zero-conf mDNS resolution
-				retryCtx, retryCancel := context.WithTimeout(cmd.Context(), 5*time.Second)
-				resp, err = client.RequestLease(retryCtx, targetHost+".local", profileName, agent, hours)
-				retryCancel()
-			}
+			peers := share.PeersNow(store) // for the lookup and the connection alike
+			client := share.NewClient(4319, peers)
+			resp, targetHost, err := share.AskPeer(cmd.Context(), peers, peer, 5*time.Second, func(ctx context.Context, address string) (*share.LeaseResponse, error) {
+				return client.RequestLease(ctx, address, profileName, agent, hours)
+			})
 			if err != nil {
 				return fmt.Errorf("lease request failed: %w", err)
 			}
@@ -301,21 +302,21 @@ func newShareRequestCmd(pm *profile.ProfileManager) *cobra.Command {
 				return fmt.Errorf("failed to install credentials: %w", err)
 			}
 
-			runAgent := resp.Agent
-			if runAgent == "" {
-				runAgent = agent
+			runAgent := cmp.Or(resp.Agent, agent)
+			if meta, err := mgr.GetLeaseMeta(localName); err == nil {
+				runAgent = meta.RunAgent()
 			}
 
 			fmt.Fprintf(cmd.OutOrStdout(), "%s Lease granted until %s\n",
 				lipgloss.NewStyle().Foreground(tui.StatusGreen).Render("✔"),
 				resp.ExpiresAt.Format(time.RFC1123))
 			fmt.Fprintf(cmd.OutOrStdout(), "Run natively with: %s\n",
-				lipgloss.NewStyle().Foreground(tui.AccentCyan).Render(fmt.Sprintf("aim run %s %s", runAgent, localName)))
+				lipgloss.NewStyle().Foreground(tui.AccentCyan).Render(fmt.Sprintf("aim run %s %s", runAgent, share.ShellWord(localName))))
 			return nil
 		},
 	}
 	cmd.Flags().IntVar(&hours, "hours", 4, "Requested lease duration in hours")
-	cmd.Flags().StringVarP(&agent, "agent", "a", "claude", "Agent type")
+	cmd.Flags().StringVarP(&agent, "agent", "a", "", "Agent type (default: the agent the profile is shared for)")
 	return cmd
 }
 
@@ -349,17 +350,19 @@ func newShareRenewCmd(pm *profile.ProfileManager) *cobra.Command {
 				}
 			}
 
-			if meta != nil && meta.SourcePeer != "" && meta.SourceProfile != "" {
-				peer = meta.SourcePeer
-				profileName = meta.SourceProfile
-			} else if strings.Contains(profArg, "/") {
+			if strings.Contains(profArg, "/") {
 				parts := strings.SplitN(profArg, "/", 2)
 				peer, profileName = parts[0], parts[1]
 			} else if strings.Contains(profArg, ":") {
 				lastIdx := strings.LastIndex(profArg, ":")
 				peer, profileName = profArg[:lastIdx], profArg[lastIdx+1:]
-			} else {
-				return fmt.Errorf("could not resolve lease peer for profile %q: please specify <peer>:<profile>", profArg)
+			}
+			if meta == nil && peer != "" && profileName != "" {
+				// The user can spell the peer as it was added, but the lease is installed under a simpler name.
+				meta, _ = mgr.GetLeaseMeta(share.LocalLeaseName(peer, profileName))
+			}
+			if meta != nil && meta.SourcePeer != "" && meta.SourceProfile != "" {
+				peer, profileName = meta.SourcePeer, meta.SourceProfile
 			}
 
 			if peer == "" || profileName == "" {
@@ -374,29 +377,14 @@ func newShareRenewCmd(pm *profile.ProfileManager) *cobra.Command {
 			defer func() {
 				_ = store.Close()
 			}()
-			targetHost := peer
-			for _, p := range store.GetPeers() {
-				shortHost := strings.TrimSuffix(strings.ToLower(p.HostName), ".local")
-				if strings.EqualFold(p.HostName, peer) || strings.EqualFold(shortHost, strings.ToLower(peer)) || p.VPNIP == peer {
-					if p.HostName != "" {
-						targetHost = p.HostName
-					} else {
-						targetHost = p.VPNIP
-					}
-					break
-				}
-			}
-
-			client := share.NewClient(4319)
-			reqCtx, reqCancel := context.WithTimeout(cmd.Context(), 5*time.Second)
-			resp, err := client.RequestLease(reqCtx, targetHost, profileName, "all", hours)
-			reqCancel()
-			if err != nil && !strings.Contains(targetHost, ".") {
-				// Retry with .local for zero-conf mDNS resolution
-				retryCtx, retryCancel := context.WithTimeout(cmd.Context(), 5*time.Second)
-				resp, err = client.RequestLease(retryCtx, targetHost+".local", profileName, "all", hours)
-				retryCancel()
-			}
+			peers := share.PeersNow(store) // for the lookup and the connection alike
+			client := share.NewClient(4319, peers)
+			// The renewal asks for the agent that was lent, so that no other login comes in its place.
+			lease := cmp.Or(meta, &share.LeaseMeta{SourcePeer: peer, SourceProfile: profileName})
+			agent := cmp.Or(lease.Agent, lease.RunAgent(), "all")
+			resp, targetHost, err := share.AskLender(cmd.Context(), peers, lease, 5*time.Second, func(ctx context.Context, address string) (*share.LeaseResponse, error) {
+				return client.RequestLease(ctx, address, profileName, agent, hours)
+			})
 			if err != nil {
 				return fmt.Errorf("renewal request failed: %w", err)
 			}
@@ -472,9 +460,39 @@ func newShareReleaseCmd(pm *profile.ProfileManager) *cobra.Command {
 			fmt.Fprintf(cmd.OutOrStdout(), "%s Leased profile %s released\n",
 				lipgloss.NewStyle().Foreground(tui.StatusGreen).Render("✔"),
 				args[0])
+			mgr.WaitForNotices()
 			return nil
 		},
 	}
+}
+
+// printKeyFingerprint shows a node key for two people to compare: the first
+// contact with a peer trusts whatever key it presents.
+func printKeyFingerprint(out io.Writer, label string, key ed25519.PublicKey) {
+	_, _ = fmt.Fprintf(out, "  %s %s\n",
+		lipgloss.NewStyle().Foreground(tui.TextMuted).Render(label),
+		lipgloss.NewStyle().Foreground(tui.TextBright).Render(share.KeyFingerprint(key)))
+}
+
+// printOwnFingerprint shows this node's key, which a teammate needs to check their first contact.
+func printOwnFingerprint(out io.Writer, aimDir string) {
+	key, _, err := share.EnsureNodeKeypair(aimDir)
+	if err != nil {
+		logger.Debug("[share] no node key to show: %v", err)
+		return
+	}
+	printKeyFingerprint(out, "Own key fingerprint:", key)
+}
+
+func printPeerFingerprint(out io.Writer, name string, key ed25519.PublicKey) {
+	if share.KeyFingerprint(key) == "" {
+		_, _ = fmt.Fprintf(out, "%s This peer sent no identity key, so you cannot borrow from it. Once your teammate has updated aim, run 'aim share peer add %s' again.\n",
+			lipgloss.NewStyle().Foreground(tui.StatusYellow).Render("!"), share.ShellWord(name))
+		return
+	}
+	printKeyFingerprint(out, "Peer key fingerprint:", key)
+	_, _ = fmt.Fprintf(out, "  Compare it with what 'aim share status' shows on your teammate's machine.\n"+
+		"  If they differ, run 'aim share peer rm %s'.\n", share.ShellWord(name))
 }
 
 func newSharePeerCmd(pm *profile.ProfileManager) *cobra.Command {
@@ -503,6 +521,7 @@ func newSharePeerCmd(pm *profile.ProfileManager) *cobra.Command {
 			fmt.Fprintf(cmd.OutOrStdout(), "%s Added peer %s (%s, profiles: %v)\n",
 				lipgloss.NewStyle().Foreground(tui.StatusGreen).Render("✔"),
 				peer.HostName, peer.VPNIP, peer.Profiles)
+			printPeerFingerprint(cmd.OutOrStdout(), ip, peer.PublicKey)
 			return nil
 		},
 	})
@@ -515,7 +534,7 @@ func newSharePeerCmd(pm *profile.ProfileManager) *cobra.Command {
 			defer func() { _ = store.Close() }()
 			peers := store.GetPeers()
 			if len(peers) == 0 {
-				fmt.Fprintln(cmd.OutOrStdout(), "No peers discovered yet.")
+				_, _ = fmt.Fprintln(cmd.OutOrStdout(), "No peers added yet.")
 				return nil
 			}
 			fmt.Fprintln(cmd.OutOrStdout(), presenter.RenderPeersTable(cmd.OutOrStdout(), peers))
@@ -569,6 +588,7 @@ func newShareServeCmd(pm *profile.ProfileManager) *cobra.Command {
 			fmt.Fprintf(cmd.OutOrStdout(), "%s AIM P2P Share Server listening on %s (press Ctrl+C to stop)\n",
 				lipgloss.NewStyle().Foreground(tui.StatusGreen).Render("✔"),
 				addr)
+			printKeyFingerprint(cmd.OutOrStdout(), "Own key fingerprint:", server.PublicKey())
 
 			errCh := make(chan error, 1)
 			go func() {

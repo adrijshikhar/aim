@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
+	"encoding/base64"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -128,6 +129,12 @@ func TestShareMCPServer_CallStatus(t *testing.T) {
 	}
 }
 
+func codexLoginPayload() *share.SharePayload {
+	return &share.SharePayload{Files: map[string]string{
+		".codex/auth.json": base64.StdEncoding.EncodeToString([]byte(`{"tokens":{"access_token":"fake"}}`)),
+	}}
+}
+
 func TestShareMCPServer_CallRequestLease(t *testing.T) {
 	tempDir := t.TempDir()
 	profilesDir := filepath.Join(tempDir, "profiles")
@@ -186,6 +193,7 @@ func TestShareMCPServer_CallRequestLease(t *testing.T) {
 				LenderNodeID: "peer1",
 				BorrowerID:   borrowerHost,
 				Signature:    sig,
+				Payload:      codexLoginPayload(),
 			})
 			return
 		}
@@ -193,7 +201,7 @@ func TestShareMCPServer_CallRequestLease(t *testing.T) {
 	}))
 	defer mockServer.Close()
 
-	client := share.NewClient(4319)
+	client := share.NewClient(4319, nil)
 	client.SetBaseURLOverride(mockServer.URL)
 
 	server := NewShareMCPServer(tempDir, profilesDir, profName)
@@ -336,6 +344,7 @@ func TestShareMCPServer_CallRequestLease_PendingPoll(t *testing.T) {
 				LenderNodeID: "peer1",
 				BorrowerID:   pollBorrowerHost,
 				Signature:    pollSig,
+				Payload:      codexLoginPayload(),
 			})
 			return
 		}
@@ -343,7 +352,7 @@ func TestShareMCPServer_CallRequestLease_PendingPoll(t *testing.T) {
 	}))
 	defer mockServer.Close()
 
-	client := share.NewClient(4319)
+	client := share.NewClient(4319, nil)
 	client.SetBaseURLOverride(mockServer.URL)
 
 	server := NewShareMCPServer(tempDir, profilesDir, profName)

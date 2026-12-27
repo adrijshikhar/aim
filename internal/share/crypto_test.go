@@ -1,6 +1,7 @@
 package share
 
 import (
+	"bytes"
 	"crypto/ed25519"
 	"crypto/rand"
 	"encoding/base64"
@@ -8,7 +9,9 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -170,5 +173,97 @@ func TestCrypto_SignAndVerifyRevocation(t *testing.T) {
 	// 6. Invalid private key length in SignRevocation
 	if badSig := SignRevocation([]byte("bad_priv"), leaseID, lenderID); badSig != "" {
 		t.Errorf("expected empty signature on invalid private key, got: %s", badSig)
+	}
+}
+
+// Teammates saved the key. A replacement made in silence would look like an interception to all of them.
+func TestEnsureNodeKeypair_NeverReplacesAKey(t *testing.T) {
+	for name, damage := range map[string]func(t *testing.T, path string){
+		"truncated": func(t *testing.T, path string) {
+			t.Helper()
+			if err := os.WriteFile(path, []byte("-----BEGIN PRIVATE KEY-----"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		},
+		"unreadable": func(t *testing.T, path string) {
+			t.Helper()
+			if err := os.Remove(path); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Mkdir(path, 0o700); err != nil {
+				t.Fatal(err)
+			}
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			if _, _, err := EnsureNodeKeypair(dir); err != nil {
+				t.Fatal(err)
+			}
+			path := filepath.Join(dir, "node.key")
+			damage(t, path)
+			before, _ := os.ReadFile(path)
+			if _, _, err := EnsureNodeKeypair(dir); err == nil {
+				t.Error("a damaged key was accepted or replaced")
+			}
+			if after, _ := os.ReadFile(path); !bytes.Equal(after, before) {
+				t.Error("the key file was changed")
+			}
+		})
+	}
+}
+
+func TestEnsureNodeKeypair_LostPublicKeyIsRestored(t *testing.T) {
+	dir := t.TempDir()
+	want, _, err := EnsureNodeKeypair(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(filepath.Join(dir, "node.pub")); err != nil {
+		t.Fatal(err)
+	}
+	if got, _, err := EnsureNodeKeypair(dir); err != nil || !got.Equal(want) {
+		t.Errorf("got key %s, %v, want the old one", KeyFingerprint(got), err)
+	}
+	if saved, err := os.ReadFile(filepath.Join(dir, "node.pub")); err != nil || !want.Equal(ed25519.PublicKey(saved)) {
+		t.Errorf("node.pub holds %x, %v", saved, err)
+	}
+}
+
+func TestEnsureNodeKeypair_ConcurrentFirstUseAgrees(t *testing.T) {
+	dir := t.TempDir()
+	keys := make([]ed25519.PublicKey, 16)
+	var wg sync.WaitGroup
+	for i := range keys {
+		wg.Go(func() {
+			pub, _, err := EnsureNodeKeypair(dir)
+			if err != nil {
+				t.Error(err)
+			}
+			keys[i] = pub
+		})
+	}
+	wg.Wait()
+	for _, key := range keys {
+		if !key.Equal(keys[0]) {
+			t.Fatalf("one machine has the keys %s and %s", KeyFingerprint(key), KeyFingerprint(keys[0]))
+		}
+	}
+}
+
+// Such a node would present a key that it cannot sign with, and no peer could reach it.
+func TestEnsureNodeKeypair_HalvesThatDoNotMatchAreRefused(t *testing.T) {
+	dir := t.TempDir()
+	_, priv, err := EnsureNodeKeypair(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	damaged := slices.Clone(priv)
+	damaged[ed25519.SeedSize] ^= 1
+	if err := os.WriteFile(filepath.Join(dir, "node.key"), damaged, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := EnsureNodeKeypair(dir); err == nil || !strings.Contains(err.Error(), "is damaged") {
+		t.Errorf("error = %v", err)
 	}
 }

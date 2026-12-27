@@ -27,6 +27,9 @@ type PeerInfo struct {
 	Profiles       []string              `json:"profiles"`
 	SharedProfiles []SharedProfileConfig `json:"shared_profiles,omitempty"`
 	PublicKey      ed25519.PublicKey     `json:"public_key,omitempty"`
+	// Addresses are the names and IPs the user typed to add this peer. The fields above, apart from VPNIP, are
+	// what the peer says about itself.
+	Addresses []string `json:"addresses,omitempty"`
 }
 
 type peerInfoWire struct {
@@ -38,6 +41,7 @@ type peerInfoWire struct {
 	Profiles       []string              `json:"profiles"`
 	SharedProfiles []SharedProfileConfig `json:"shared_profiles,omitempty"`
 	PublicKey      string                `json:"public_key,omitempty"`
+	Addresses      []string              `json:"addresses,omitempty"`
 }
 
 func (p PeerInfo) MarshalJSON() ([]byte, error) {
@@ -54,6 +58,7 @@ func (p PeerInfo) MarshalJSON() ([]byte, error) {
 		Profiles:       p.Profiles,
 		SharedProfiles: p.SharedProfiles,
 		PublicKey:      pubKeyHex,
+		Addresses:      p.Addresses,
 	})
 }
 
@@ -67,6 +72,7 @@ func (p *PeerInfo) UnmarshalJSON(data []byte) error {
 		Profiles       []string              `json:"profiles"`
 		SharedProfiles []SharedProfileConfig `json:"shared_profiles,omitempty"`
 		RawPubKey      any                   `json:"public_key,omitempty"`
+		Addresses      []string              `json:"addresses,omitempty"`
 	}
 	var raw rawPeer
 	if err := json.Unmarshal(data, &raw); err != nil {
@@ -79,6 +85,7 @@ func (p *PeerInfo) UnmarshalJSON(data []byte) error {
 	p.LastSeen = raw.LastSeen
 	p.Profiles = raw.Profiles
 	p.SharedProfiles = raw.SharedProfiles
+	p.Addresses = raw.Addresses
 	p.PublicKey = nil
 
 	if raw.RawPubKey != nil {
@@ -93,12 +100,18 @@ func (p *PeerInfo) UnmarshalJSON(data []byte) error {
 			if len(v) == ed25519.PublicKeySize {
 				b := make([]byte, len(v))
 				for i, num := range v {
-					if n, ok := num.(float64); ok {
-						b[i] = byte(n)
+					n, ok := num.(float64)
+					if !ok || n != float64(byte(n)) {
+						return fmt.Errorf("the public key of peer %q is damaged", raw.HostName)
 					}
+					b[i] = byte(n)
 				}
 				p.PublicKey = ed25519.PublicKey(b)
 			}
+		}
+		// Without this, a damaged key would leave an entry that takes the next key it is offered.
+		if p.PublicKey == nil && raw.RawPubKey != "" {
+			return fmt.Errorf("the public key of peer %q is damaged", raw.HostName)
 		}
 	}
 	return nil
@@ -134,6 +147,10 @@ type PendingRequestInfo struct {
 	ExpiresAt time.Time    `json:"expires_at"`
 }
 
+// RequestLifetime is how long a lease request waits for approval. The dashboard also gives a borrower that long to
+// collect an approved lease before it takes the lease for returned.
+const RequestLifetime = 30 * time.Minute
+
 type ShareRequestRecord struct {
 	ID             string    `json:"id"`
 	Direction      string    `json:"direction"` // "incoming" or "outgoing"
@@ -147,6 +164,14 @@ type ShareRequestRecord struct {
 	ExpiresAt      time.Time `json:"expires_at"`
 	LeaseID        string    `json:"lease_id,omitempty"`
 	ErrorMessage   string    `json:"error_message,omitempty"`
+	// LenderKey is the key of the peer that an outgoing request went to. Only GetShareRequest returns it.
+	LenderKey ed25519.PublicKey `json:"-"`
+}
+
+// Lease describes the lease that an outgoing request asks for, so that AskLender leads to the peer that got the
+// request. Its name or address can belong to another machine by now.
+func (r *ShareRequestRecord) Lease() *LeaseMeta {
+	return &LeaseMeta{SourcePeer: r.PeerID, SourceProfile: r.ProfileName, LenderKey: r.LenderKey}
 }
 
 func (r *ShareRequestRecord) ToPendingInfo() PendingRequestInfo {

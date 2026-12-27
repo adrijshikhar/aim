@@ -8,7 +8,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
-	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -108,6 +107,7 @@ func TestShareRenewCommand_WithMockServer(t *testing.T) {
 	var mu sync.Mutex
 	requestCount := 0
 	pollCount := 0
+	var lastAgent string
 
 	pub, priv, _ := ed25519.GenerateKey(rand.Reader)
 	borrowerHost, _ := os.Hostname()
@@ -116,7 +116,7 @@ func TestShareRenewCommand_WithMockServer(t *testing.T) {
 	}
 
 	var tsAddr string
-	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	tsAddr = startTLSLender(t, priv, func(w http.ResponseWriter, r *http.Request) {
 		mu.Lock()
 		defer mu.Unlock()
 
@@ -124,6 +124,7 @@ func TestShareRenewCommand_WithMockServer(t *testing.T) {
 			requestCount++
 			var req share.LeaseRequest
 			_ = json.NewDecoder(r.Body).Decode(&req)
+			lastAgent = req.Agent
 
 			if req.ProfileName == "pending-work" {
 				w.Header().Set("Content-Type", "application/json")
@@ -157,7 +158,7 @@ func TestShareRenewCommand_WithMockServer(t *testing.T) {
 				ExpiresAt:    renewExp,
 				Payload: &share.SharePayload{
 					Files: map[string]string{
-						".claude/.credentials.json": base64.StdEncoding.EncodeToString([]byte(`{"token":"secret-renewed"}`)),
+						".claude/.credentials.json": base64.StdEncoding.EncodeToString([]byte(`{"claudeAiOauth":{"accessToken":"secret-renewed"}}`)),
 					},
 				},
 			})
@@ -167,7 +168,7 @@ func TestShareRenewCommand_WithMockServer(t *testing.T) {
 		if r.URL.Path == "/api/share/poll" {
 			pollCount++
 			pollExp := time.Now().Add(2 * time.Hour)
-			pollSig := share.SignLease(priv, "ls_poll_approved", tsAddr, borrowerHost, "work", "claude", pollExp.UTC().Format(time.RFC3339))
+			pollSig := share.SignLease(priv, "ls_poll_approved", tsAddr, borrowerHost, "pending-work", "claude", pollExp.UTC().Format(time.RFC3339))
 			w.Header().Set("Content-Type", "application/json")
 			_ = json.NewEncoder(w).Encode(share.LeaseResponse{
 				Status:       "approved",
@@ -175,12 +176,12 @@ func TestShareRenewCommand_WithMockServer(t *testing.T) {
 				LenderNodeID: tsAddr,
 				BorrowerID:   borrowerHost,
 				Signature:    pollSig,
-				ProfileName:  "work",
+				ProfileName:  "pending-work",
 				Agent:        "claude",
 				ExpiresAt:    pollExp,
 				Payload: &share.SharePayload{
 					Files: map[string]string{
-						".claude/.credentials.json": base64.StdEncoding.EncodeToString([]byte(`{"token":"secret-polled"}`)),
+						".claude/.credentials.json": base64.StdEncoding.EncodeToString([]byte(`{"claudeAiOauth":{"accessToken":"secret-polled"}}`)),
 					},
 				},
 			})
@@ -188,9 +189,7 @@ func TestShareRenewCommand_WithMockServer(t *testing.T) {
 		}
 
 		http.NotFound(w, r)
-	}))
-	defer ts.Close()
-	tsAddr = ts.Listener.Addr().String()
+	})
 
 	tempDir := t.TempDir()
 	t.Setenv("AIM_HOME", tempDir)
@@ -198,6 +197,7 @@ func TestShareRenewCommand_WithMockServer(t *testing.T) {
 	_ = store.SavePeer(share.PeerInfo{
 		ID:        tsAddr,
 		HostName:  tsAddr,
+		VPNIP:     "127.0.0.1",
 		PublicKey: pub,
 	})
 	_ = store.Close()
@@ -220,7 +220,7 @@ func TestShareRenewCommand_WithMockServer(t *testing.T) {
 		ExpiresAt:    initExp,
 		Payload: &share.SharePayload{
 			Files: map[string]string{
-				".claude/.credentials.json": base64.StdEncoding.EncodeToString([]byte(`{"token":"secret-old"}`)),
+				".claude/.credentials.json": base64.StdEncoding.EncodeToString([]byte(`{"claudeAiOauth":{"accessToken":"secret-old"}}`)),
 			},
 		},
 	}
@@ -270,7 +270,7 @@ func TestShareRenewCommand_WithMockServer(t *testing.T) {
 	cmd = newShareCmd(reg, pm)
 	cmd.SetOut(buf)
 	cmd.SetErr(buf)
-	peerArg := fmt.Sprintf("%s:work", ts.Listener.Addr().String())
+	peerArg := fmt.Sprintf("%s:work", tsAddr)
 	cmd.SetArgs([]string{"renew", peerArg, "--hours", "3"})
 
 	if err := cmd.Execute(); err != nil {
@@ -285,7 +285,7 @@ func TestShareRenewCommand_WithMockServer(t *testing.T) {
 	cmd = newShareCmd(reg, pm)
 	cmd.SetOut(buf)
 	cmd.SetErr(buf)
-	pendingArg := fmt.Sprintf("%s:pending-work", ts.Listener.Addr().String())
+	pendingArg := fmt.Sprintf("%s:pending-work", tsAddr)
 	cmd.SetArgs([]string{"renew", pendingArg})
 
 	if err := cmd.Execute(); err != nil {
@@ -317,7 +317,7 @@ func TestShareRenewCommand_WithMockServer(t *testing.T) {
 	cmd = newShareCmd(reg, pm)
 	cmd.SetOut(buf)
 	cmd.SetErr(buf)
-	deniedArg := fmt.Sprintf("%s:denied-work", ts.Listener.Addr().String())
+	deniedArg := fmt.Sprintf("%s:denied-work", tsAddr)
 	cmd.SetArgs([]string{"renew", deniedArg})
 
 	if err := cmd.Execute(); err == nil {
@@ -331,11 +331,17 @@ func TestShareRenewCommand_WithMockServer(t *testing.T) {
 	cmd = newShareCmd(reg, pm)
 	cmd.SetOut(buf)
 	cmd.SetErr(buf)
-	slashArg := fmt.Sprintf("%s/work", ts.Listener.Addr().String())
+	slashArg := fmt.Sprintf("%s/work", tsAddr)
 	cmd.SetArgs([]string{"renew", slashArg})
 
 	if err := cmd.Execute(); err != nil {
 		t.Fatalf("expected successful renewal with slash format, got err: %v", err)
+	}
+	mu.Lock()
+	renewedAgent := lastAgent
+	mu.Unlock()
+	if renewedAgent != "claude" {
+		t.Errorf("the renewal asked for %q, want the agent that was lent", renewedAgent)
 	}
 	if !strings.Contains(buf.String(), "Successfully renewed lease") {
 		t.Errorf("expected success message, got: %s", buf.String())

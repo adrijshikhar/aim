@@ -457,10 +457,15 @@ func ClaudeScopedKeychainService(claudeConfigDir string) string {
 	return fmt.Sprintf("Claude Code-credentials-%x", sum[:4])
 }
 
+// UsesClaudeKeychain reports whether Claude can keep a login in a Keychain on this system.
+func UsesClaudeKeychain() bool {
+	return runtime.GOOS == "darwin" || os.Getenv("AIM_MOCK_KEYCHAIN") != ""
+}
+
 // ReadScopedClaudeKeychainCredentials reads credentials exclusively from the profile's
 // scoped macOS Keychain service, without falling back to any host or other profile's account.
 func ReadScopedClaudeKeychainCredentials(claudeConfigDir string) []byte {
-	if runtime.GOOS != "darwin" && os.Getenv("AIM_MOCK_KEYCHAIN") == "" {
+	if !UsesClaudeKeychain() {
 		return nil
 	}
 	scopedService := ClaudeScopedKeychainService(claudeConfigDir)

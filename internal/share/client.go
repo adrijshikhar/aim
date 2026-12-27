@@ -1,9 +1,10 @@
 package share
 
 import (
-	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -15,19 +16,21 @@ import (
 	"time"
 )
 
+const clientTimeout = 10 * time.Second
+
+// Client talks to the share server of a peer.
 type Client struct {
 	port            int
-	httpClient      *http.Client
+	peers           PeerSource
 	baseURLOverride string
+	dialContext     func(ctx context.Context, network, addr string) (net.Conn, error) // nil dials normally
 }
 
-func NewClient(port int) *Client {
-	return &Client{
-		port: port,
-		httpClient: &http.Client{
-			Timeout: 10 * time.Second,
-		},
-	}
+// NewClient returns a client that identifies peers by the keys pinned in peers.
+// Without a pinned key it refuses to ask another machine for credentials, so a
+// nil peers is only of use for loopback.
+func NewClient(port int, peers PeerSource) *Client {
+	return &Client{port: port, peers: peers}
 }
 
 // SetBaseURLOverride sets an explicit base URL for testing with httptest.Server.
@@ -53,13 +56,8 @@ func (c *Client) resolveBaseURL(target string) string {
 }
 
 func (c *Client) RequestLease(ctx context.Context, peerIP, profile, agent string, hours int) (*LeaseResponse, error) {
-	baseURL := c.resolveBaseURL(peerIP)
-	requesterID, _ := os.Hostname()
-	if requesterID == "" {
-		requesterID = "local-node"
-	}
 	reqBody := LeaseRequest{
-		RequesterID:    requesterID,
+		RequesterID:    localNodeName(),
 		RequesterIP:    peerIP,
 		ProfileName:    profile,
 		Agent:          agent,
@@ -70,13 +68,13 @@ func (c *Client) RequestLease(ctx context.Context, peerIP, profile, agent string
 		return nil, err
 	}
 
-	req, err := http.NewRequestWithContext(ctx, "POST", baseURL+"/api/share/request", bytes.NewReader(data))
-	if err != nil {
-		return nil, err
+	resp, err := c.sendPinned(ctx, peerIP, http.MethodPost, "/api/share/request", data)
+	if lost, ok := errors.AsType[*unreachableError](err); ok && lost.connected {
+		// The lender may have granted the lease already. Asking again would make it grant another one, so this is
+		// no unreachableError, after which AskPeer would try the next address.
+		return nil, fmt.Errorf("the connection to %s was lost before its answer arrived (%v), so the request may have been received; "+
+			"check with your teammate before you ask again", lost.host, lost.cause)
 	}
-	req.Header.Set("Content-Type", "application/json")
-
-	resp, err := c.httpClient.Do(req)
 	if err != nil {
 		return nil, err
 	}
@@ -99,15 +97,7 @@ func (c *Client) RequestLease(ctx context.Context, peerIP, profile, agent string
 }
 
 func (c *Client) PollLease(ctx context.Context, peerIP, requestID string) (*LeaseResponse, error) {
-	baseURL := c.resolveBaseURL(peerIP)
-
-	reqURL := fmt.Sprintf("%s/api/share/poll?request_id=%s", baseURL, url.QueryEscape(requestID))
-	req, err := http.NewRequestWithContext(ctx, "GET", reqURL, nil)
-	if err != nil {
-		return nil, err
-	}
-
-	resp, err := c.httpClient.Do(req)
+	resp, err := c.sendPinned(ctx, peerIP, http.MethodGet, "/api/share/poll?request_id="+url.QueryEscape(requestID), nil)
 	if err != nil {
 		return nil, err
 	}
@@ -133,17 +123,10 @@ func (c *Client) PollLease(ctx context.Context, peerIP, requestID string) (*Leas
 }
 
 func (c *Client) CancelLeaseRequest(ctx context.Context, peerIP, requestID string) error {
-	baseURL := c.resolveBaseURL(peerIP)
-
 	reqBody := map[string]string{"request_id": requestID}
 	data, _ := json.Marshal(reqBody)
-	req, err := http.NewRequestWithContext(ctx, "POST", baseURL+"/api/share/cancel", bytes.NewReader(data))
-	if err != nil {
-		return err
-	}
-	req.Header.Set("Content-Type", "application/json")
-
-	resp, err := c.httpClient.Do(req)
+	// The request ID is all it takes to collect the credentials once the lender approves.
+	resp, err := c.sendPinned(ctx, peerIP, http.MethodPost, "/api/share/cancel", data)
 	if err != nil {
 		return err
 	}
@@ -155,6 +138,35 @@ func (c *Client) CancelLeaseRequest(ctx context.Context, peerIP, requestID strin
 	return nil
 }
 
+// ReleaseLease tells the lender that a lease was given back. borrowerID is the name it was borrowed under.
+func (c *Client) ReleaseLease(ctx context.Context, peerIP, leaseID, borrowerID string) error {
+	data, err := json.Marshal(map[string]string{"lease_id": leaseID, "borrower_id": cmp.Or(borrowerID, localNodeName())})
+	if err != nil {
+		return err
+	}
+	resp, err := c.sendPinned(ctx, peerIP, http.MethodPost, "/api/share/lease/release", data)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = resp.Body.Close() }()
+	switch {
+	case resp.StatusCode == http.StatusOK:
+		return nil
+	case resp.StatusCode >= http.StatusInternalServerError:
+		return fmt.Errorf("%w: host returned status %s", errUnavailable, resp.Status)
+	default:
+		return fmt.Errorf("host returned status %s", resp.Status)
+	}
+}
+
+// localNodeName is how this machine introduces itself to a lender.
+func localNodeName() string {
+	if name, err := os.Hostname(); err == nil && name != "" {
+		return name
+	}
+	return "local-node"
+}
+
 type LeaseStatusResponse struct {
 	LeaseID string `json:"lease_id"`
 	Active  bool   `json:"active"`
@@ -163,15 +175,7 @@ type LeaseStatusResponse struct {
 }
 
 func (c *Client) CheckLeaseStatus(ctx context.Context, peerIP, leaseID string) (*LeaseStatusResponse, error) {
-	baseURL := c.resolveBaseURL(peerIP)
-
-	reqURL := fmt.Sprintf("%s/api/share/lease/status?lease_id=%s", baseURL, url.QueryEscape(leaseID))
-	req, err := http.NewRequestWithContext(ctx, "GET", reqURL, nil)
-	if err != nil {
-		return nil, err
-	}
-
-	resp, err := c.httpClient.Do(req)
+	resp, err := c.sendPinned(ctx, peerIP, http.MethodGet, "/api/share/lease/status?lease_id="+url.QueryEscape(leaseID), nil)
 	if err != nil {
 		return nil, err
 	}
@@ -181,7 +185,7 @@ func (c *Client) CheckLeaseStatus(ctx context.Context, peerIP, leaseID string) (
 		return &LeaseStatusResponse{LeaseID: leaseID, Active: false, Revoked: true, Expired: true}, nil
 	}
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("host returned status %s", resp.Status)
+		return nil, fmt.Errorf("%w: host returned status %s", errUnavailable, resp.Status)
 	}
 
 	var statusResp LeaseStatusResponse

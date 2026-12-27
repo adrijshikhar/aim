@@ -42,21 +42,6 @@ func TestBuildPeerShareURL_IPv4IPv6AndHostnames(t *testing.T) {
 	}
 }
 
-func TestEntryMatchesPeer_CanonicalHostEquality(t *testing.T) {
-	shortPeer := share.PeerInfo{HostName: "mac.local", VPNIP: "100.64.0.5"}
-	if entryMatchesPeer("macbook-pro:work", "other-peer", shortPeer) {
-		t.Fatal("substring host match collision: 'mac' must not match 'macbook-pro:work'")
-	}
-
-	fullPeer := share.PeerInfo{HostName: "MacBook-Pro.local", VPNIP: "100.64.0.9"}
-	if !entryMatchesPeer("macbook-pro:work", "", fullPeer) {
-		t.Fatal("expected canonical peer prefix match for 'macbook-pro:work'")
-	}
-	if !entryMatchesPeer("other:work", "100.64.0.9", fullPeer) {
-		t.Fatal("expected exact VPNIP match for sourcePeer")
-	}
-}
-
 func FuzzParsePeerHost(f *testing.F) {
 	for _, seed := range []string{"", "100.64.0.1", "100.64.0.1:4319", "::1", "[::1]:4319", "fe80::1%en0", "host.local:4319"} {
 		f.Add(seed)

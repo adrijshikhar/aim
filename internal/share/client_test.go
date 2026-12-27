@@ -72,7 +72,7 @@ func TestClient_ResolveBaseURL(t *testing.T) {
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			client := NewClient(4319)
+			client := NewClient(4319, nil)
 			if tc.override != "" {
 				client.SetBaseURLOverride(tc.override)
 			}
@@ -190,7 +190,7 @@ func TestClient_NetworkFailureModes(t *testing.T) {
 			ts := httptest.NewServer(tc.handler)
 			defer ts.Close()
 
-			client := NewClient(4319)
+			client := NewClient(4319, nil)
 			client.SetBaseURLOverride(ts.URL)
 
 			ctx := context.Background()
@@ -220,7 +220,7 @@ func TestClient_EscapesQueryParams(t *testing.T) {
 	}))
 	defer ts.Close()
 
-	c := NewClient(4319)
+	c := NewClient(4319, nil)
 	c.SetBaseURLOverride(ts.URL)
 
 	if _, err := c.PollLease(context.Background(), ts.URL, "req_1&evil=2"); err != nil {
@@ -245,7 +245,7 @@ func TestClient_CancelLeaseRequest_LimitsErrorBody(t *testing.T) {
 	}))
 	defer ts.Close()
 
-	c := NewClient(4319)
+	c := NewClient(4319, nil)
 	c.SetBaseURLOverride(ts.URL)
 
 	err := c.CancelLeaseRequest(context.Background(), ts.URL, "req_big")

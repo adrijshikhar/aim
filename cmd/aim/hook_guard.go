@@ -7,7 +7,6 @@ import (
 	"io"
 	"os"
 	"path/filepath"
-	"strings"
 	"time"
 
 	"github.com/aim-cli/aim/internal/config"
@@ -138,19 +137,7 @@ func executeHookGuardForDir(aimDir, profDir, profName string, stdinBytes []byte,
 	isInvalidSig := false
 	var pinnedPubKey ed25519.PublicKey
 	if aimDir != "" {
-		store := share.NewStore(aimDir)
-		for _, p := range store.GetPeers() {
-			if (meta.LenderNodeID != "" && p.ID == meta.LenderNodeID) ||
-				strings.EqualFold(p.HostName, meta.SourcePeer) ||
-				p.ID == meta.SourcePeer ||
-				p.VPNIP == meta.SourcePeer {
-				if len(p.PublicKey) == ed25519.PublicKeySize {
-					pinnedPubKey = p.PublicKey
-					break
-				}
-			}
-		}
-		_ = store.Close()
+		_, pinnedPubKey = meta.Lender(share.PeersIn(aimDir))
 	}
 
 	if len(pinnedPubKey) != ed25519.PublicKeySize || meta.Signature == "" {
@@ -212,7 +199,7 @@ func executeHookGuardForDir(aimDir, profDir, profName string, stdinBytes []byte,
 			profName, reason,
 			lipgloss.NewStyle().Foreground(tui.StatusYellow).Render("[aim]"),
 			lipgloss.NewStyle().Foreground(tui.AccentCyan).Render("[aim]"),
-			profName,
+			share.ShellWord(profName),
 		)
 		fmt.Fprint(out, banner)
 		return &ExitError{Code: 1}

@@ -476,6 +476,10 @@ export interface PeerInfoDTO {
   last_seen: string;
   profiles: string[];
   shared_profiles?: SharedProfileConfigDTO[];
+  /** What the user typed to add this peer. The host name is only what the peer calls itself. */
+  addresses?: string[];
+  /** The saved identity key, in hex. Older entries have none. */
+  public_key?: string;
 }
 
 export interface ActiveLeaseDTO {
@@ -649,17 +653,22 @@ export async function toggleShareProfile(payload: {
   return handleResponse<{ ok: boolean; enabled: boolean }>(res);
 }
 
-export async function addSharePeer(host: string): Promise<PeerInfoDTO> {
+export interface AddedPeerDTO extends PeerInfoDTO {
+  fingerprint: string;
+}
+
+export async function addSharePeer(host: string): Promise<AddedPeerDTO> {
   const res = await fetch(`${BASE_URL}/share/peers`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ host }),
   });
-  return handleResponse<PeerInfoDTO>(res);
+  return handleResponse<AddedPeerDTO>(res);
 }
 
 export async function requestShareLease(payload: {
   peer: string;
+  public_key?: string;
   profile: string;
   agent: string;
   hours: number;

@@ -41,6 +41,7 @@ import {
   pollShareRequest,
   ShareStatusDTO,
   PeerInfoDTO,
+  AddedPeerDTO,
   ProfileDTO,
   ActiveLeaseDTO,
   SchedulePolicyDTO,
@@ -66,6 +67,7 @@ import {
   DialogDescription,
   DialogFooter,
 } from '@/components/ui/dialog';
+import { localLeaseName, shellWord } from '@/lib/share';
 import { cn } from '@/lib/utils';
 import { TeammateCardsSkeleton } from '@/components/Skeletons';
 
@@ -142,6 +144,12 @@ type ShareMode = 'off' | 'request' | 'auto';
 
 // Module-level in-memory cache and sessionStorage persistence to guarantee 0ms instant view switching and reload with zero skeleton flash
 let networkMemoryCache: ShareStatusDTO | null = null;
+const ONLINE_WINDOW_MS = 5 * 60 * 1000;
+
+function isOnline(peer: PeerInfoDTO, now: number): boolean {
+  return !peer.last_seen || now - new Date(peer.last_seen).getTime() < ONLINE_WINDOW_MS;
+}
+
 const NETWORK_STORAGE_KEY = 'aim_network_status_cache_v1';
 
 function getInitialNetworkStatus(): ShareStatusDTO | null {
@@ -201,7 +209,7 @@ function BorrowedLeaseCard({
     }
   }, [installedAgents, selectedAgent]);
 
-  const activeRunCmd = `aim run ${selectedAgent} ${lease.local_profile}`;
+  const activeRunCmd = `aim run ${shellWord(selectedAgent)} ${shellWord(lease.local_profile)}`;
   const copyKey = `${lease.local_profile}-${selectedAgent}`;
 
   return (
@@ -279,7 +287,7 @@ function BorrowedLeaseCard({
           <div className="flex items-center gap-2 min-w-0 flex-1 text-muted-foreground select-all truncate">
             <span className="text-accent-cyan font-bold select-none shrink-0">$</span>
             <span className="text-foreground truncate whitespace-nowrap">
-              aim run <strong className="text-accent-cyan font-semibold">{selectedAgent}</strong> {lease.local_profile}
+              aim run <strong className="text-accent-cyan font-semibold">{shellWord(selectedAgent)}</strong> {shellWord(lease.local_profile)}
             </span>
           </div>
           <Button
@@ -326,6 +334,7 @@ export function NetworkView({ profiles = [] }: NetworkViewProps) {
 
   // Connect Peer Modal state
   const [isConnectOpen, setIsConnectOpen] = React.useState(false);
+  const [addedPeer, setAddedPeer] = React.useState<AddedPeerDTO | null>(null);
   const [addHost, setAddHost] = React.useState('');
   const [isAdding, setIsAdding] = React.useState(false);
 
@@ -496,7 +505,7 @@ export function NetworkView({ profiles = [] }: NetworkViewProps) {
     const agent = profObj?.agent || 'claude';
     const existingConfig = data?.shared_profiles?.find((s) => s.name === profileName);
     const ttlStr = existingConfig?.max_lease_ttl
-      ? `${Math.max(1, Math.round(existingConfig.max_lease_ttl / 1e9 / 3600))}h`
+      ? `${existingConfig.max_lease_ttl}ns`
       : '4h';
     try {
       await toggleShareProfile({
@@ -661,7 +670,7 @@ export function NetworkView({ profiles = [] }: NetworkViewProps) {
       await revokeShareLease(leaseId);
       toast({
         title: 'Lease Revoked',
-        description: `Revoked credential lease ${leaseId}. Teammate sandbox access disabled.`,
+        description: `Revoked credential lease ${leaseId}. Your teammate's aim removes the credentials once it receives the notice or its next lease check gets through.`,
         variant: 'success',
       });
       await loadStatus(false);
@@ -786,8 +795,8 @@ export function NetworkView({ profiles = [] }: NetworkViewProps) {
         auto: 'Global Sharing: Auto Approve',
       };
       const descs: Record<ShareMode, string> = {
-        off: 'Profile sharing is disabled on this node.',
-        request: 'Global sharing active. Teammate lease requests require approval.',
+        off: 'Teammates can reach only profiles with an active schedule.',
+        request: 'Global sharing active. Teammate lease requests require approval, except for profiles set to Auto Approve.',
         auto: 'Global sharing active. Teammate lease requests are granted automatically.',
       };
       toast({
@@ -816,11 +825,13 @@ export function NetworkView({ profiles = [] }: NetworkViewProps) {
       const peer = await addSharePeer(addHost.trim());
       toast({
         title: 'Teammate Connected',
-        description: `Verified ${peer.hostname} (${peer.profiles?.length || 0} shared profiles)`,
+        description: `Added ${peer.hostname} (${peer.profiles?.length || 0} shared profiles)`,
         variant: 'success',
       });
       setAddHost('');
-      setIsConnectOpen(false);
+      setAddedPeer(peer);
+      // The fingerprint has to be seen even if the dialog was closed while the peer was being added.
+      setIsConnectOpen(true);
       await loadStatus();
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : 'Could not reach teammate';
@@ -836,10 +847,19 @@ export function NetworkView({ profiles = [] }: NetworkViewProps) {
 
   const handleRequestLease = async () => {
     if (!selectedPeer || !selectedProfile) return;
+    if (!selectedPeer.public_key) {
+      toast({
+        title: 'Teammate Has No Identity Key',
+        description: `aim cannot verify who answers as ${selectedPeer.hostname}. Once they have updated aim, connect them again and compare fingerprints.`,
+        variant: 'destructive',
+      });
+      return;
+    }
     setIsRequesting(true);
     try {
       const res = await requestShareLease({
         peer: selectedPeer.hostname,
+        public_key: selectedPeer.public_key,
         profile: selectedProfile,
         agent: selectedAgent,
         hours: leaseHours,
@@ -849,7 +869,7 @@ export function NetworkView({ profiles = [] }: NetworkViewProps) {
         const grantedAgent = res.agent || selectedAgent;
         toast({
           title: 'Lease Granted',
-          description: `Installed as ${res.local_profile}. Run with: aim run ${grantedAgent} ${res.local_profile}`,
+          description: `Installed as ${res.local_profile}. Run with: aim run ${shellWord(grantedAgent)} ${shellWord(res.local_profile)}`,
           variant: 'success',
         });
         setSelectedPeer(null);
@@ -979,6 +999,8 @@ export function NetworkView({ profiles = [] }: NetworkViewProps) {
         (p.profiles && p.profiles.some((prof) => prof.toLowerCase().includes(q)))
     );
   }, [data?.peers, filterQuery]);
+
+  const onlinePeerCount = filteredPeers.filter((peer) => isOnline(peer, currentTime)).length;
 
   const filteredAuditLogs = React.useMemo(() => {
     if (!data?.audit_logs) return [];
@@ -1171,14 +1193,14 @@ export function NetworkView({ profiles = [] }: NetworkViewProps) {
                 value: 'off',
                 label: 'Off',
                 dotColor: effectiveGlobalMode === 'off' ? 'bg-[#999999]' : 'bg-[#555555]',
-                title: 'Global sharing is OFF — node is private and unreachable by teammates',
+                title: 'Global sharing is OFF — teammates can reach only profiles with an active schedule',
               },
               {
                 value: 'request',
                 label: 'Request',
                 dotColor: effectiveGlobalMode === 'request' ? 'bg-[#52a8ff]' : 'bg-[#555555]',
                 activeClassName: 'bg-[#142334] text-[#52a8ff] border-[#1f4068]',
-                title: 'Global sharing is in Request mode — teammate lease requests require manual approval',
+                title: 'Global sharing is in Request mode — teammate lease requests require manual approval, except for profiles set to Auto Approve',
               },
               {
                 value: 'auto',
@@ -1248,7 +1270,7 @@ export function NetworkView({ profiles = [] }: NetworkViewProps) {
                         </span>
                       </TooltipTrigger>
                       <TooltipContent className="max-w-xs text-xs font-sans">
-                        Subnet broadcast address used to automatically announce and discover teammates without a centralized server.
+                        Broadcast address of the VPN subnet. AIM does not search the subnet: add teammates by host name or VPN address.
                       </TooltipContent>
                     </Tooltip>
                   </TooltipProvider>
@@ -1256,7 +1278,7 @@ export function NetworkView({ profiles = [] }: NetworkViewProps) {
               ) : isLoading && !data ? (
                 <span>Detecting network tunnel interface and assigned subnet IP...</span>
               ) : (
-                <span>Connect to your corporate VPN (Pritunl / OpenVPN / Wireguard) to discover teammates across your subnet.</span>
+                <span>Connect to your corporate VPN (Pritunl / OpenVPN / Wireguard) to reach your teammates.</span>
               )}
             </div>
           </div>
@@ -1330,11 +1352,11 @@ export function NetworkView({ profiles = [] }: NetworkViewProps) {
           </TabsList>
 
           <div className="hidden md:flex items-center gap-3">
-            {data?.active_leases && data.active_leases.length > 0 && (
+            {activeBorrowedLeases.length > 0 && (
               <span className="text-xs font-mono text-muted-foreground flex items-center gap-1.5">
                 <Clock className="h-3.5 w-3.5 text-[#61afef]" />
                 <span>
-                  {data.active_leases.filter((l) => !l.is_expired && new Date(l.expires_at).getTime() > currentTime).length} borrowed
+                  {activeBorrowedLeases.length} borrowed
                 </span>
               </span>
             )}
@@ -1408,20 +1430,20 @@ export function NetworkView({ profiles = [] }: NetworkViewProps) {
             </Card>
           )}
 
-          {/* Discovered Teammates & Shared Profiles Section */}
+          {/* Teammates & Shared Profiles Section */}
           <section className="space-y-4">
             <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3 pb-3 border-b border-border/40">
               <div className="space-y-0.5">
                 <div className="flex items-center gap-2">
                   <Laptop className="h-4 w-4 text-[#61afef]" />
                   <h2 className="text-sm font-semibold text-foreground">
-                    Discovered Teammates
+                    Your Teammates
                   </h2>
                   <Badge
                     variant="outline"
                     className="text-[11px] font-mono py-0.5 px-1.5 rounded-[4px] border-border/70 bg-secondary/60 text-muted-foreground"
                   >
-                    {filteredPeers.length} online
+                    {onlinePeerCount} of {filteredPeers.length} online
                   </Badge>
                 </div>
                 <p className="text-xs text-muted-foreground">
@@ -1488,7 +1510,7 @@ export function NetworkView({ profiles = [] }: NetworkViewProps) {
                 <div className="mb-4 flex items-center justify-between px-3.5 py-2 rounded-geist border border-accent-cyan/30 bg-accent-cyan/5 text-accent-cyan text-xs font-mono animate-in fade-in duration-150">
                   <div className="flex items-center gap-2">
                     <RotateCw className="h-3.5 w-3.5 animate-spin shrink-0" />
-                    <span>Scanning subnet mesh for teammates &amp; profile statuses...</span>
+                    <span>Refreshing saved teammates &amp; profile statuses...</span>
                   </div>
                   <span className="text-[11px] opacity-70">Live polling</span>
                 </div>
@@ -1498,7 +1520,7 @@ export function NetworkView({ profiles = [] }: NetworkViewProps) {
                 <TeammateCardsSkeleton count={3} />
               ) : !data || !data.peers || data.peers.length === 0 ? (
                 <div className="space-y-4">
-                  {/* Your Node & Global Sharing Policy Card (Always visible even when 0 teammates discovered) */}
+                  {/* Your Node & Global Sharing Policy Card (Always visible even without teammates) */}
                   <div className="p-5 rounded-geist border border-border bg-card space-y-4 shadow-xs">
                     <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pb-3 border-b border-border/40">
                       <div className="space-y-0.5 min-w-0">
@@ -1527,8 +1549,8 @@ export function NetworkView({ profiles = [] }: NetworkViewProps) {
                         </div>
                         <p className="text-xs text-muted-foreground">
                           {isVpnActive
-                            ? `Active on subnet as ${vpn?.ip}:4319 • Ready for teammate discovery`
-                            : 'Local mesh node ready. Connect to VPN to enable automated teammate discovery.'}
+                            ? `Active on subnet as ${vpn?.ip}:4319 • Teammates can add you by this address`
+                            : 'Local node ready. Connect to your VPN so that teammates can reach you.'}
                         </p>
                       </div>
 
@@ -1620,7 +1642,7 @@ export function NetworkView({ profiles = [] }: NetworkViewProps) {
                         <div className="flex items-center gap-2">
                           <AlertTriangle className="h-4 w-4 text-status-warning shrink-0" />
                           <span className="text-foreground">
-                            Global Sharing is currently <strong>Off</strong>. Teammates cannot discover your node or request leases until sharing is enabled.
+                            Global Sharing is currently <strong>Off</strong>. Teammates can see and request only profiles with an active schedule.
                           </span>
                         </div>
                         <div className="flex items-center gap-2 shrink-0">
@@ -1643,17 +1665,17 @@ export function NetworkView({ profiles = [] }: NetworkViewProps) {
                     )}
                   </div>
 
-                  {/* Empty Teammate Mesh Discovery Card */}
+                  {/* Empty Teammates Card */}
                   <div className="p-10 text-center border border-dashed border-border rounded-geist bg-card/40 space-y-3">
                     <div className="h-10 w-10 rounded-full bg-secondary border border-border flex items-center justify-center mx-auto text-muted-foreground">
                       <Radio className="h-5 w-5 text-accent-cyan animate-pulse" />
                     </div>
                     <div className="space-y-1">
                       <h4 className="text-sm font-semibold text-foreground font-sans">
-                        No Teammates Discovered Yet
+                        No Teammates Added Yet
                       </h4>
                       <p className="text-xs text-muted-foreground max-w-md mx-auto leading-relaxed">
-                        AIM actively listens for teammates broadcasting on the internal VPN subnet via mDNS. When a teammate starts sharing an agent profile, they will appear here automatically.
+                        Add a teammate by their VPN IP or host name. AIM does not search the network, so nobody appears here on their own. Refresh then shows what your teammates share.
                       </p>
                     </div>
                     <div className="flex items-center justify-center gap-2 pt-1">
@@ -1685,9 +1707,7 @@ export function NetworkView({ profiles = [] }: NetworkViewProps) {
                 <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-2 xl:grid-cols-3 gap-4">
                   {filteredPeers.map((peer) => {
                     const profileCount = peer.profiles?.length || 0;
-                    const isPeerOnline = peer.last_seen
-                      ? (currentTime - new Date(peer.last_seen).getTime()) < 5 * 60 * 1000
-                      : true;
+                    const isPeerOnline = isOnline(peer, currentTime);
                     const displayIp = peer.vpn_ip ? peer.vpn_ip.replace(/:\d+$/, '') : '';
                     return (
                       <Card
@@ -1739,8 +1759,9 @@ export function NetworkView({ profiles = [] }: NetworkViewProps) {
                             <div className="divide-y divide-border/40">
                               {peer.profiles.map((prof) => {
                                 const sp = peer.shared_profiles?.find((p) => p.name === prof);
-                                const offeredAgents = (sp?.agents && sp.agents.length > 0) ? sp.agents : [sp?.agent || 'claude'];
-                                const agent = offeredAgents[0];
+                                // A teammate names no agent when the profile has no login. Their machine then says so on request.
+                                const offeredAgents = (sp?.agents && sp.agents.length > 0) ? sp.agents : [sp ? sp.agent : 'claude'].filter(Boolean);
+                                const agent = offeredAgents[0] || '';
                                 const isAuto = sp ? sp.auto_approve : true;
                                 return (
                                   <div
@@ -2042,7 +2063,7 @@ export function NetworkView({ profiles = [] }: NetworkViewProps) {
                 onClick={() => setActiveTab('teammates')}
                 className="h-8 text-xs font-sans rounded-geist border-border bg-secondary hover:bg-muted text-foreground cursor-pointer"
               >
-                Browse Discovered Teammates
+                Browse Teammates
               </Button>
             </div>
           ) : (
@@ -2431,7 +2452,7 @@ export function NetworkView({ profiles = [] }: NetworkViewProps) {
                   <span className="text-xs font-semibold text-foreground">Global Sharing is Currently Off</span>
                 </div>
                 <p className="text-xs text-muted-foreground max-w-xl">
-                  Your node is completely private. Teammates on your subnet cannot discover your profiles or request leases until sharing is enabled.
+                  Teammates can see and request only profiles with an active schedule. Leases that you already granted go on until they expire or you revoke them.
                 </p>
               </div>
               <div className="flex items-center gap-2 shrink-0">
@@ -2472,7 +2493,7 @@ export function NetworkView({ profiles = [] }: NetworkViewProps) {
                     </Badge>
                   </div>
                   <span className="text-xs text-muted-foreground font-mono">
-                    Revoke access instantly anytime
+                    Revoking takes effect once your teammate is online
                   </span>
                 </div>
                 <CardDescription className="text-xs text-muted-foreground pt-1">
@@ -2560,7 +2581,7 @@ export function NetworkView({ profiles = [] }: NetworkViewProps) {
                   </Badge>
                 </div>
                 <p className="text-xs text-muted-foreground">
-                  Profiles on this machine that teammates on the VPN mesh can discover and lease.
+                  Profiles on this machine that teammates on the VPN can see and lease.
                 </p>
               </div>
             </div>
@@ -2958,7 +2979,7 @@ export function NetworkView({ profiles = [] }: NetworkViewProps) {
                   </Badge>
                 </div>
                 <span className="text-xs text-muted-foreground font-mono">
-                  Tamper-evident mesh audit trail
+                  Sharing events on this machine
                 </span>
               </div>
 
@@ -3110,8 +3131,54 @@ export function NetworkView({ profiles = [] }: NetworkViewProps) {
       </Tabs>
 
       {/* Connect Peer Dialog Modal */}
-      <Dialog open={isConnectOpen} onOpenChange={setIsConnectOpen}>
+      <Dialog
+        open={isConnectOpen}
+        onOpenChange={(open) => {
+          setIsConnectOpen(open);
+          if (!open) setAddedPeer(null);
+        }}
+      >
         <DialogContent className="max-w-md bg-[#111111] border-[#262626] text-[#ededed] p-6 shadow-2xl rounded-geist">
+          {addedPeer ? (
+            <>
+              <DialogHeader className="space-y-1 pb-3 border-b border-[#222222] pr-6">
+                <div className="flex items-center gap-2">
+                  <Laptop className="h-4 w-4 text-[#61afef]" />
+                  <DialogTitle className="text-base font-semibold text-[#ededed]">
+                    {addedPeer.fingerprint ? 'Compare the Key Fingerprint' : 'No Identity Key'}
+                  </DialogTitle>
+                </div>
+                <DialogDescription className="text-xs text-[#888888]">
+                  {addedPeer.fingerprint
+                    ? `This is the key of the machine that answered as ${addedPeer.hostname}. Ask your teammate, in person or by phone, for what "aim share status" shows on their machine.`
+                    : `${addedPeer.hostname} sent no identity key, so you cannot borrow from it. Your teammate needs to run "aim update"; then add them again.`}
+                </DialogDescription>
+              </DialogHeader>
+              {addedPeer.fingerprint && (
+                <div className="py-4 space-y-3">
+                  <code className="block break-all p-2 text-xs font-mono bg-[#141414] border border-[#262626] rounded-geist text-foreground">
+                    {addedPeer.fingerprint}
+                  </code>
+                  <p className="text-xs text-muted-foreground">
+                    If it differs, another machine may have answered. Remove it with <code>aim share peer rm</code> and the address you entered, and do not borrow from it.
+                  </p>
+                </div>
+              )}
+              <DialogFooter className="pt-2 border-t border-[#222222]">
+                <Button
+                  type="button"
+                  size="sm"
+                  onClick={() => {
+                    setIsConnectOpen(false);
+                    setAddedPeer(null);
+                  }}
+                  className="rounded-geist text-xs bg-foreground text-background hover:bg-foreground/90 font-medium"
+                >
+                  Done
+                </Button>
+              </DialogFooter>
+            </>
+          ) : (
           <form onSubmit={handleAddPeer}>
             <DialogHeader className="space-y-1 pb-3 border-b border-[#222222] pr-6">
               <div className="flex items-center gap-2">
@@ -3164,6 +3231,7 @@ export function NetworkView({ profiles = [] }: NetworkViewProps) {
               </Button>
             </DialogFooter>
           </form>
+          )}
         </DialogContent>
       </Dialog>
 
@@ -3248,7 +3316,7 @@ export function NetworkView({ profiles = [] }: NetworkViewProps) {
               <div className="pt-2 border-t border-[#1f1f1f] flex items-center justify-between">
                 <span className="text-[#888888]">Local Profile ID</span>
                 <span className="font-mono font-bold text-accent-cyan">
-                  {selectedPeer?.hostname}:{selectedProfile}
+                  {localLeaseName(selectedPeer?.hostname || '', selectedProfile)}
                 </span>
               </div>
             </div>
@@ -3333,7 +3401,7 @@ export function NetworkView({ profiles = [] }: NetworkViewProps) {
               </DialogTitle>
             </div>
             <DialogDescription className="text-xs text-[#888888] pt-1.5 font-sans">
-              Are you sure you want to revoke this lease? Teammate credentials and sandbox access will be disabled immediately.
+              Are you sure you want to revoke this lease? Your teammate's aim removes the credentials when it hears of it, or at its next lease check. While their machine is offline, the credentials stay there.
             </DialogDescription>
           </DialogHeader>
 

@@ -24,6 +24,7 @@ func setupIsolatedNode(t *testing.T, nodeName string) (string, *profile.ProfileM
 	t.Setenv("AIM_HOME", dir)
 	pm := profile.NewProfileManager(dir)
 	store := share.NewStore(dir)
+	t.Cleanup(func() { _ = store.Close() })
 	return dir, pm, store
 }
 
@@ -291,7 +292,7 @@ func TestShare_P2P_FullLifecycle(t *testing.T) {
 	if err := os.MkdirAll(claudeDir, 0700); err != nil {
 		t.Fatal(err)
 	}
-	credPayload := `{"account_id":"acc_12345","access_token":"sk-ant-test-secret-token"}`
+	credPayload := `{"claudeAiOauth":{"accessToken":"sk-ant-test-secret-token"}}`
 	if err := os.WriteFile(filepath.Join(claudeDir, ".credentials.json"), []byte(credPayload), 0600); err != nil {
 		t.Fatal(err)
 	}
@@ -313,7 +314,7 @@ func TestShare_P2P_FullLifecycle(t *testing.T) {
 	nodeBDir, pmB, storeB := setupIsolatedNode(t, "borrower-node")
 
 	// Create borrower client talking to Node A's test server URL
-	clientB := share.NewClient(0)
+	clientB := share.NewClient(0, nil)
 	clientB.SetBaseURLOverride(tsA.URL)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
@@ -414,7 +415,7 @@ func TestShare_P2P_ManualApprovalWorkflow(t *testing.T) {
 	if err := os.MkdirAll(codexDir, 0700); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(codexDir, "config.toml"), []byte(`api_key = "sk-codex-123"`), 0600); err != nil {
+	if err := os.WriteFile(filepath.Join(codexDir, "auth.json"), []byte(`{"OPENAI_API_KEY":"sk-codex-123"}`), 0600); err != nil {
 		t.Fatal(err)
 	}
 
@@ -430,7 +431,7 @@ func TestShare_P2P_ManualApprovalWorkflow(t *testing.T) {
 	tsA := httptest.NewServer(serverA.Handler())
 	defer tsA.Close()
 
-	clientB := share.NewClient(0)
+	clientB := share.NewClient(0, nil)
 	clientB.SetBaseURLOverride(tsA.URL)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
@@ -473,8 +474,8 @@ func TestShare_P2P_ManualApprovalWorkflow(t *testing.T) {
 	if approvedResp.Payload == nil || approvedResp.Payload.Files == nil {
 		t.Fatalf("expected credentials payload in approved response")
 	}
-	if _, ok := approvedResp.Payload.Files[".codex/config.toml"]; !ok {
-		t.Errorf("missing config.toml in payload: %+v", approvedResp.Payload.Files)
+	if _, ok := approvedResp.Payload.Files[".codex/auth.json"]; !ok {
+		t.Errorf("missing auth.json in payload: %+v", approvedResp.Payload.Files)
 	}
 }
 
@@ -495,7 +496,7 @@ func TestShare_P2P_DenialWorkflow(t *testing.T) {
 	tsA := httptest.NewServer(serverA.Handler())
 	defer tsA.Close()
 
-	clientB := share.NewClient(0)
+	clientB := share.NewClient(0, nil)
 	clientB.SetBaseURLOverride(tsA.URL)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
@@ -542,7 +543,7 @@ func TestShare_P2P_SecurityEnforcement(t *testing.T) {
 		tsA := httptest.NewServer(serverA.Handler())
 		defer tsA.Close()
 
-		clientB := share.NewClient(0)
+		clientB := share.NewClient(0, nil)
 		clientB.SetBaseURLOverride(tsA.URL)
 
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)

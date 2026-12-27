@@ -1,6 +1,7 @@
 package main
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -34,10 +35,10 @@ var (
 	leaseHeartbeatInterval = 60 * time.Second
 )
 
-func getShareClient(port int) *share.Client {
+func getShareClient(port int, peers share.PeerSource) *share.Client {
 	leaseMu.RLock()
 	defer leaseMu.RUnlock()
-	return newShareClient(port)
+	return newShareClient(port, peers)
 }
 
 func getHeartbeatInterval() time.Duration {
@@ -197,6 +198,13 @@ func isLeaseTarget(pm *profile.ProfileManager, name string) bool {
 	return profile.IsLeased(name) || (pm != nil && pm.IsLeased(name))
 }
 
+const (
+	// autoLeaseTimeout bounds one attempt to borrow a profile that is not installed yet. All attempts get twice that.
+	autoLeaseTimeout = 5 * time.Second
+	// startCheckTimeout bounds one attempt to check a lease before the agent starts. All attempts get twice that.
+	startCheckTimeout = 600 * time.Millisecond
+)
+
 func executeRunWithOptions(ctx context.Context, reg *agents.Registry, pm *profile.ProfileManager, opts RunOptions) int {
 	if ctx == nil {
 		ctx = context.Background()
@@ -230,15 +238,13 @@ func executeRunWithOptions(ctx context.Context, reg *agents.Registry, pm *profil
 		leaseFile := filepath.Join(candidateDir, ".aim-lease.json")
 		if _, err := os.Stat(leaseFile); os.IsNotExist(err) {
 			logger.Debug("[run] Leased profile %q not found locally, attempting auto-lease from %s...", profileName, hostPart)
-			client := getShareClient(4319)
-			reqCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-			resp, reqErr := client.RequestLease(reqCtx, hostPart, profPart, adapter.Name(), 2)
+			peers := share.PeersNow(share.PeersIn(shareBaseDir(pm)))
+			client := getShareClient(4319, peers)
+			reqCtx, cancel := context.WithTimeout(ctx, 2*autoLeaseTimeout)
+			resp, _, reqErr := share.AskPeer(reqCtx, peers, hostPart, autoLeaseTimeout, func(ctx context.Context, address string) (*share.LeaseResponse, error) {
+				return client.RequestLease(ctx, address, profPart, adapter.Name(), 2)
+			})
 			cancel()
-			if reqErr != nil && !strings.Contains(hostPart, ".") {
-				retryCtx, retryCancel := context.WithTimeout(ctx, 5*time.Second)
-				resp, reqErr = client.RequestLease(retryCtx, hostPart+".local", profPart, adapter.Name(), 2)
-				retryCancel()
-			}
 			if reqErr != nil || resp == nil || resp.Status != "approved" {
 				errReason := "lease request failed"
 				if reqErr != nil {
@@ -278,14 +284,26 @@ func executeRunWithOptions(ctx context.Context, reg *agents.Registry, pm *profil
 		// Active verification with peer host if connected
 		meta, metaErr := mgr.GetLeaseMeta(profileName)
 		if metaErr == nil && meta != nil && meta.LeaseID != "" {
-			client := getShareClient(4319)
-			checkCtx, checkCancel := context.WithTimeout(ctx, 600*time.Millisecond)
-			st, checkErr := client.CheckLeaseStatus(checkCtx, hostPart, meta.LeaseID)
+			peers := share.PeersNow(share.PeersIn(shareBaseDir(pm)))
+			client := getShareClient(4319, peers)
+			checkCtx, checkCancel := context.WithTimeout(ctx, 2*startCheckTimeout)
+			// The profile name spells the peer without dots, so the lease says whom to ask.
+			meta.SourcePeer = cmp.Or(meta.SourcePeer, hostPart)
+			st, _, checkErr := share.AskLender(checkCtx, peers, meta, startCheckTimeout, func(ctx context.Context, address string) (*share.LeaseStatusResponse, error) {
+				return client.CheckLeaseStatus(ctx, address, meta.LeaseID)
+			})
 			checkCancel()
-			if checkErr == nil && st != nil && (st.Revoked || !st.Active) {
-				_ = mgr.RevokeLease(profileName)
+			if checkErr == nil && st != nil && st.LeaseID == meta.LeaseID && (st.Revoked || !st.Active) {
+				// Only the lease that was asked about: another command can have renewed it meanwhile.
+				_ = mgr.RecordLeaseHeartbeat(profileName, meta.LeaseID, false)
 				fmt.Fprintf(os.Stderr, "Error: Leased profile %q has been revoked by host %s.\n", profileName, hostPart)
 				return 1
+			}
+			// The run starts, but the user must know: without a check, the lease guard stops the agent's tools
+			// after five minutes.
+			if share.IsPeerTrustError(checkErr) {
+				fmt.Fprintf(os.Stderr, "%s Lease check with %s failed: %v\n",
+					lipgloss.NewStyle().Foreground(tui.StatusRed).Render("!"), meta.SourcePeer, checkErr)
 			}
 		}
 	} else {
@@ -726,52 +744,27 @@ func performLeaseHeartbeat(ctx context.Context, profDir, profileName string) {
 		return
 	}
 
-	// Prefer the cached VPN address and keep the lender's hostname as a fallback.
 	baseDir := config.BaseDir()
 	if root := filepath.Dir(profDir); filepath.Base(root) == "profiles" {
 		baseDir = filepath.Dir(root)
 	}
-	store := share.NewStore(baseDir)
-	targets := []string{targetPeer}
-	for _, p := range store.GetPeers() {
-		shortHost := strings.TrimSuffix(strings.ToLower(p.HostName), ".local")
-		if (meta.LenderNodeID != "" && p.ID == meta.LenderNodeID) ||
-			strings.EqualFold(p.HostName, targetPeer) ||
-			strings.EqualFold(shortHost, strings.ToLower(targetPeer)) ||
-			p.ID == targetPeer ||
-			p.VPNIP == targetPeer {
-			if p.HostName != "" {
-				targets[0] = p.HostName
-			}
-			if p.VPNIP != "" && !strings.EqualFold(p.VPNIP, targets[0]) {
-				targets = append([]string{p.VPNIP}, targets...)
-			}
-			break
-		}
-	}
-	_ = store.Close()
-
-	client := getShareClient(4319)
-	check := func(target string) (*share.LeaseStatusResponse, error) {
-		checkCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-		defer cancel()
-		return client.CheckLeaseStatus(checkCtx, target, meta.LeaseID)
-	}
-	for _, target := range targets {
-		if ctx.Err() != nil {
-			return
-		}
-		status, err := check(target)
-		if err != nil && ctx.Err() == nil && !strings.ContainsAny(target, ".:") {
-			status, err = check(target + ".local")
-		}
-		if err != nil || status == nil || status.LeaseID != meta.LeaseID {
-			continue
-		}
-		mgr := share.NewLeaseManager(filepath.Dir(profDir))
-		if err := mgr.RecordLeaseHeartbeat(profileName, meta.LeaseID, status.Active && !status.Revoked && !status.Expired); err != nil {
-			logger.Debug("[supervisor] failed to record heartbeat for %q: %v", profileName, err)
-		}
+	peers := share.PeersNow(share.PeersIn(baseDir))
+	client := getShareClient(4319, peers)
+	// The caller also watches for tampering, and must not wait for one address after another.
+	checkCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	status, _, err := share.AskLender(checkCtx, peers, &meta, 2*time.Second, func(ctx context.Context, address string) (*share.LeaseStatusResponse, error) {
+		return client.CheckLeaseStatus(ctx, address, meta.LeaseID)
+	})
+	if err != nil {
+		logger.Debug("[supervisor] lease heartbeat for %q failed: %v", profileName, err)
 		return
+	}
+	if status.LeaseID != meta.LeaseID {
+		return
+	}
+	mgr := share.NewLeaseManager(filepath.Dir(profDir))
+	if err := mgr.RecordLeaseHeartbeat(profileName, meta.LeaseID, status.Active && !status.Revoked && !status.Expired); err != nil {
+		logger.Debug("[supervisor] failed to record heartbeat for %q: %v", profileName, err)
 	}
 }
