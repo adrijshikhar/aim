@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.22.4](https://github.com/adrijshikhar/aim/compare/v0.22.3...v0.22.4) (2026-12-27)
+
+
+### Bug Fixes
+
+* **audit:** security, race, error-handling, lint fixes and TDD flow coverage ([#131](https://github.com/adrijshikhar/aim/issues/131)) ([3f9db38](https://github.com/adrijshikhar/aim/commit/3f9db389626b13a8c2dab1d9b21a02bfc55304a9))
+* **share:** encrypt lent credentials and lend only the login ([#133](https://github.com/adrijshikhar/aim/issues/133)) ([1572fd8](https://github.com/adrijshikhar/aim/commit/1572fd83c05e5e682004a7b23a5757064e657d9d))
+
 ## [0.22.3](https://github.com/adrijshikhar/aim/compare/v0.22.2...v0.22.3) (2026-12-26)
 
 
