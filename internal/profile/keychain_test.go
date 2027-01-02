@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"slices"
+	"strings"
 	"sync"
 	"testing"
 
@@ -20,12 +21,16 @@ func TestGetIgnoredKeychainEntries(t *testing.T) {
 	}
 
 	hasAgy := false
+	hasAgyUnified := false
 	hasClaude := false
 	hasCodex := false
 
 	for _, e := range entries {
 		if e.Agent == "agy" && e.Service == "gemini" && e.Account == "antigravity" {
 			hasAgy = true
+		}
+		if e.Agent == "agy" && e.Service == "gemini" && e.Account == AgyUnifiedKeychainAccount {
+			hasAgyUnified = true
 		}
 		if e.Agent == "claude" && e.Service == "claude-code" {
 			hasClaude = true
@@ -37,6 +42,9 @@ func TestGetIgnoredKeychainEntries(t *testing.T) {
 
 	if !hasAgy {
 		t.Errorf("missing default entry for agy (gemini/antigravity)")
+	}
+	if !hasAgyUnified {
+		t.Errorf("missing default entry for agy unified (gemini/%s)", AgyUnifiedKeychainAccount)
 	}
 	if !hasClaude {
 		t.Errorf("missing default entry for claude (claude-code)")
@@ -549,5 +557,150 @@ func TestProfileManager_RemoveAgent_PurgesKeychainWhenOtherAgentsRemain(t *testi
 	}
 	if !slices.Contains(deleted, scopedService) {
 		t.Fatalf("expected scoped keychain service %q to be deleted; deleted=%v", scopedService, deleted)
+	}
+}
+
+func TestGetAgentKeychainToken_SkipsAgyUnified(t *testing.T) {
+	t.Setenv("AIM_MOCK_KEYCHAIN", "1")
+	const unified = `{"token":{"access_token":"unified_should_skip"},"unified":true}`
+	const legacy = `{"token":{"access_token":"legacy_ok"}}`
+
+	defer SetKeychainPasswordGetterForTest(func(service, account string) (string, error) {
+		if service == "gemini" && account == AgyUnifiedKeychainAccount {
+			return unified, nil
+		}
+		if service == "gemini" && account == "antigravity" {
+			return legacy, nil
+		}
+		return "", fmt.Errorf("missing %s/%s", service, account)
+	})()
+
+	got, err := GetAgentKeychainToken("agy")
+	if err != nil {
+		t.Fatalf("GetAgentKeychainToken(agy) failed: %v", err)
+	}
+	if !strings.Contains(string(got), "legacy_ok") {
+		t.Fatalf("expected legacy token fallback, got %s", string(got))
+	}
+}
+
+func TestHarvestAgyUnifiedKeychainToken_SkipsInvalidStates(t *testing.T) {
+	t.Setenv("AIM_MOCK_KEYCHAIN", "1")
+	const encoded = "go-keyring-base64:eyJ0b2tlbiI6eyJhY2Nlc3NfdG9rZW4iOiJ1bmlmaWVkX2FjY2VzcyIsInJlZnJlc2hfdG9rZW4iOiJ1bmlmaWVkX3JlZnJlc2gifSwidW5pZmllZCI6dHJ1ZSwiaWRfdG9rZW5fZW1haWwiOiJib3RAZXhhbXBsZS5jb20ifQ=="
+	currentPayload := encoded
+
+	var deleted []string
+	defer SetKeychainPasswordGetterForTest(func(service, account string) (string, error) {
+		if service == "gemini" && account == AgyUnifiedKeychainAccount {
+			return currentPayload, nil
+		}
+		return "", fmt.Errorf("unexpected lookup %s/%s", service, account)
+	})()
+	defer SetKeychainPasswordDeleterForTest(func(service, account string) error {
+		deleted = append(deleted, service+"/"+account)
+		return nil
+	})()
+
+	// Without marker file, unified Keychain entry must never be harvested.
+	if HarvestAgyUnifiedKeychainToken(context.Background(), t.TempDir(), "") {
+		t.Fatal("expected false when unified session marker is absent")
+	}
+
+	profDir := t.TempDir()
+	markerPath := AgyUnifiedSessionPath(profDir)
+	if err := os.MkdirAll(filepath.Dir(markerPath), 0o700); err != nil {
+		t.Fatalf("mkdir .gemini: %v", err)
+	}
+	if err := os.WriteFile(markerPath, nil, 0o600); err != nil {
+		t.Fatalf("write marker: %v", err)
+	}
+
+	// Unchanged pre-existing Keychain entry must not be harvested.
+	unchangedHash := SnapshotAgyUnifiedKeychainHash(context.Background())
+	if unchangedHash == "" || HarvestAgyUnifiedKeychainToken(context.Background(), profDir, unchangedHash) {
+		t.Fatal("expected false when keychain payload did not change")
+	}
+
+	// Valid JSON without OAuth tokens must not be written or delete marker/keychain.
+	currentPayload = `{"not_a_token":true}`
+	if HarvestAgyUnifiedKeychainToken(context.Background(), profDir, unchangedHash) {
+		t.Fatal("expected false for JSON payload without OAuth tokens")
+	}
+	if _, err := os.Stat(markerPath); err != nil {
+		t.Fatalf("expected marker preserved for non-token JSON, err=%v", err)
+	}
+	if len(deleted) != 0 {
+		t.Fatalf("expected no keychain deletion for invalid states, got %v", deleted)
+	}
+}
+
+func TestHarvestAgyUnifiedKeychainToken_MigratesAndProtectsExisting(t *testing.T) {
+	t.Setenv("AIM_MOCK_KEYCHAIN", "1")
+	const encoded = "go-keyring-base64:eyJ0b2tlbiI6eyJhY2Nlc3NfdG9rZW4iOiJ1bmlmaWVkX2FjY2VzcyIsInJlZnJlc2hfdG9rZW4iOiJ1bmlmaWVkX3JlZnJlc2gifSwidW5pZmllZCI6dHJ1ZSwiaWRfdG9rZW5fZW1haWwiOiJib3RAZXhhbXBsZS5jb20ifQ=="
+
+	var deleted []string
+	defer SetKeychainPasswordGetterForTest(func(service, account string) (string, error) {
+		if service == "gemini" && account == AgyUnifiedKeychainAccount {
+			return encoded, nil
+		}
+		return "", fmt.Errorf("unexpected lookup %s/%s", service, account)
+	})()
+	defer SetKeychainPasswordDeleterForTest(func(service, account string) error {
+		deleted = append(deleted, service+"/"+account)
+		return nil
+	})()
+
+	profDir := t.TempDir()
+	markerPath := AgyUnifiedSessionPath(profDir)
+	if err := os.MkdirAll(filepath.Dir(markerPath), 0o700); err != nil {
+		t.Fatalf("mkdir .gemini: %v", err)
+	}
+	if err := os.WriteFile(markerPath, nil, 0o600); err != nil {
+		t.Fatalf("write marker: %v", err)
+	}
+
+	if !HarvestAgyUnifiedKeychainToken(context.Background(), profDir, "") {
+		t.Fatal("expected true when unified session marker and changed keychain token are present")
+	}
+	tokPath := filepath.Join(profDir, ".gemini", "antigravity-cli", "antigravity-oauth-token")
+	got, err := readFileInDir(filepath.Dir(tokPath), filepath.Base(tokPath))
+	if err != nil {
+		t.Fatalf("read harvested token: %v", err)
+	}
+	if !strings.Contains(string(got), "bot@example.com") {
+		t.Fatalf("unexpected harvested token payload: %s", string(got))
+	}
+	if fi, err := os.Stat(tokPath); err != nil || fi.Mode().Perm() != 0o600 {
+		t.Fatalf("expected harvested token mode 0600, err=%v", err)
+	}
+	if _, err := os.Stat(markerPath); !os.IsNotExist(err) {
+		t.Fatalf("expected unified session marker removed, err=%v", err)
+	}
+	if !slices.Contains(deleted, "gemini/"+AgyUnifiedKeychainAccount) {
+		t.Fatalf("expected shared unified keychain entry deleted, got %v", deleted)
+	}
+}
+
+func TestHarvestAgyUnifiedKeychainToken_PreservesExistingToken(t *testing.T) {
+	t.Setenv("AIM_MOCK_KEYCHAIN", "1")
+	const encoded = "go-keyring-base64:eyJ0b2tlbiI6eyJhY2Nlc3NfdG9rZW4iOiJ1bmlmaWVkX2FjY2VzcyJ9fQ=="
+	defer SetKeychainPasswordGetterForTest(func(_, _ string) (string, error) {
+		return encoded, nil
+	})()
+
+	profDir := t.TempDir()
+	markerPath := AgyUnifiedSessionPath(profDir)
+	tokPath := filepath.Join(profDir, ".gemini", "antigravity-cli", "antigravity-oauth-token")
+	if err := os.MkdirAll(filepath.Dir(tokPath), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(markerPath, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(tokPath, []byte(`{"token":{"access_token":"keep"}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if HarvestAgyUnifiedKeychainToken(context.Background(), profDir, "") {
+		t.Fatal("expected false when local token already exists")
 	}
 }

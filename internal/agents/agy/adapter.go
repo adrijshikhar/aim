@@ -501,6 +501,11 @@ func (a *Adapter) loginWithNativeCLI(ctx context.Context, profileName, profileDi
 
 	tokenPath := a.TokenPath(profileDir)
 	prevTokenData := stashExistingTokenFile(tokenPath)
+	// Remove any stale unified-session marker so agy cannot inherit another
+	// profile's shared Keychain token during login, and snapshot the current
+	// shared Keychain entry so aborted logins cannot steal an unchanged token.
+	_ = os.Remove(profile.AgyUnifiedSessionPath(profileDir))
+	prevUnifiedHash := profile.SnapshotAgyUnifiedKeychainHash(ctx)
 
 	cmd := exec.CommandContext(ctx, bin) //nolint:gosec // bin is resolved via exec.LookPath for adapter binary
 	cmd.Dir = profileDir
@@ -515,6 +520,15 @@ func (a *Adapter) loginWithNativeCLI(ctx context.Context, profileName, profileDi
 
 	runErr := cmd.Run()
 	hasNewToken := a.HasCredentials(profileDir)
+	if !hasNewToken {
+		harvestCtx := context.Background()
+		if ctx != nil {
+			harvestCtx = context.WithoutCancel(ctx)
+		}
+		if profile.HarvestAgyUnifiedKeychainToken(harvestCtx, profileDir, prevUnifiedHash) {
+			hasNewToken = a.HasCredentials(profileDir)
+		}
+	}
 	if runErr != nil && !hasNewToken {
 		if restoreErr := restoreTokenFile(tokenPath, prevTokenData); restoreErr != nil {
 			return errors.Join(runErr, fmt.Errorf("restore previous token: %w", restoreErr))
@@ -603,7 +617,7 @@ func (a *Adapter) PrepareEnv(ctx context.Context, profileName, profileDir string
 // PostLaunch monitors and harvests OAuth tokens from macOS Keychain for unauthenticated profiles.
 // Authenticated profiles run with SSH_CONNECTION (keyring bypass mode) and never touch the Keychain.
 func (a *Adapter) PostLaunch(ctx context.Context, profileName, profileDir string) {
-	if profileDir == "" || !profile.ShouldSeedCredentials(profileName) || profile.IsAgentLoggedOut(profileDir, a.Name()) {
+	if profileDir == "" || profile.IsAgentLoggedOut(profileDir, a.Name()) {
 		return
 	}
 
@@ -616,13 +630,26 @@ func (a *Adapter) PostLaunch(ctx context.Context, profileName, profileDir string
 		return
 	}
 
+	// Snapshot the shared unified Keychain entry at launch and only harvest on exit
+	// if it actually changed, avoiding cross-profile theft or mid-session breakage.
+	prevUnifiedHash := profile.SnapshotAgyUnifiedKeychainHash(ctx)
+
+	if !profile.ShouldSeedCredentials(profileName) {
+		<-ctx.Done()
+		_ = profile.HarvestAgyUnifiedKeychainToken(context.WithoutCancel(ctx), profileDir, prevUnifiedHash)
+		return
+	}
+
 	ticker := time.NewTicker(1 * time.Second)
 	defer ticker.Stop()
 
 	for {
 		select {
 		case <-ctx.Done():
-			_ = profile.HarvestKeychainTokenToProfile(a.Name(), profileDir)
+			exitCtx := context.WithoutCancel(ctx)
+			if !profile.HarvestAgyUnifiedKeychainToken(exitCtx, profileDir, prevUnifiedHash) {
+				_ = profile.HarvestKeychainTokenToProfile(a.Name(), profileDir)
+			}
 			return
 		case <-ticker.C:
 			if profile.HarvestKeychainTokenToProfile(a.Name(), profileDir) {

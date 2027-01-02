@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -1782,5 +1783,197 @@ func TestAgyAdapter_HarvestCredentials_PreservesExistingLocalToken(t *testing.T)
 	}
 	if err := a.HarvestCredentials(context.Background(), "work", profileDir); err == nil {
 		t.Fatal("expected HarvestCredentials to reject logged-out profile")
+	}
+}
+
+func setupUnifiedMarkerMockAgy(t *testing.T) string {
+	t.Helper()
+	t.Setenv("AIM_MOCK_KEYCHAIN", "1")
+	t.Setenv("AIM_AGY_CLIENT_ID", "")
+	t.Setenv("AIM_AGY_CLIENT_SECRET", "")
+
+	binDir := t.TempDir()
+	mockAgy := filepath.Join(binDir, "agy")
+	script := `#!/bin/sh
+if [ -f "$HOME/.gemini/antigravity-unified-session" ]; then
+    echo "ERROR: stale unified marker was not removed before launch" >&2
+    exit 9
+fi
+mkdir -p "$HOME/.gemini"
+: > "$HOME/.gemini/antigravity-unified-session"
+exit 130
+`
+	if err := os.WriteFile(mockAgy, []byte(script), 0o700); err != nil { //nolint:gosec // test mock executable
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	profDir := t.TempDir()
+	markerPath := profile.AgyUnifiedSessionPath(profDir)
+	if err := os.MkdirAll(filepath.Dir(markerPath), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(markerPath, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return profDir
+}
+
+func TestAgyLogin_AbortedUnifiedDoesNotStealToken(t *testing.T) {
+	const oldEncoded = "go-keyring-base64:eyJ0b2tlbiI6eyJhY2Nlc3NfdG9rZW4iOiJvbGRfdW5pZmllZF90b2tlbiJ9LCJ1bmlmaWVkIjp0cnVlLCJpZF90b2tlbl9lbWFpbCI6Im9sZEBleGFtcGxlLmNvbSJ9"
+	var deleted []string
+	defer profile.SetKeychainPasswordGetterForTest(func(service, account string) (string, error) {
+		if service == "gemini" && account == profile.AgyUnifiedKeychainAccount {
+			return oldEncoded, nil
+		}
+		return "", fmt.Errorf("unexpected lookup %s/%s", service, account)
+	})()
+	defer profile.SetKeychainPasswordDeleterForTest(func(service, account string) error {
+		deleted = append(deleted, service+"/"+account)
+		return nil
+	})()
+
+	profDir := setupUnifiedMarkerMockAgy(t)
+	adapter := NewAdapter()
+	if err := adapter.Login(context.Background(), "rs", profDir); err == nil {
+		t.Fatal("expected error when unified keychain payload did not change")
+	}
+	if adapter.HasCredentials(profDir) {
+		t.Fatal("expected no credentials stolen from unchanged keychain")
+	}
+	if len(deleted) != 0 {
+		t.Fatalf("expected no keychain deletion on aborted login, got %v", deleted)
+	}
+}
+
+func TestAgyLogin_HarvestsUnifiedKeychainSession(t *testing.T) {
+	const oldEncoded = "go-keyring-base64:eyJ0b2tlbiI6eyJhY2Nlc3NfdG9rZW4iOiJvbGRfdW5pZmllZF90b2tlbiJ9LCJ1bmlmaWVkIjp0cnVlLCJpZF90b2tlbl9lbWFpbCI6Im9sZEBleGFtcGxlLmNvbSJ9"
+	const newEncoded = "go-keyring-base64:eyJ0b2tlbiI6eyJhY2Nlc3NfdG9rZW4iOiJ1bmlmaWVkX2xvZ2luX3Rva2VuIn0sInVuaWZpZWQiOnRydWUsImlkX3Rva2VuX2VtYWlsIjoicnNAZXhhbXBsZS5jb20ifQ=="
+
+	calls := 0
+	var deleted []string
+	defer profile.SetKeychainPasswordGetterForTest(func(service, account string) (string, error) {
+		if service == "gemini" && account == profile.AgyUnifiedKeychainAccount {
+			calls++
+			if calls == 1 {
+				return oldEncoded, nil
+			}
+			return newEncoded, nil
+		}
+		return "", fmt.Errorf("unexpected lookup %s/%s", service, account)
+	})()
+	defer profile.SetKeychainPasswordDeleterForTest(func(service, account string) error {
+		deleted = append(deleted, service+"/"+account)
+		return nil
+	})()
+
+	profDir := setupUnifiedMarkerMockAgy(t)
+	adapter := NewAdapter()
+	if err := adapter.Login(context.Background(), "rs", profDir); err != nil {
+		t.Fatalf("Login failed: %v", err)
+	}
+	if !adapter.HasCredentials(profDir) {
+		t.Fatal("expected harvested credentials after unified login")
+	}
+	if _, err := os.Stat(profile.AgyUnifiedSessionPath(profDir)); !os.IsNotExist(err) {
+		t.Fatalf("expected unified session marker removed after harvest, err=%v", err)
+	}
+	if len(deleted) != 1 || deleted[0] != "gemini/"+profile.AgyUnifiedKeychainAccount {
+		t.Fatalf("expected unified keychain entry deleted once, got %v", deleted)
+	}
+}
+
+func TestAgy_PostLaunch_HarvestsUnifiedOnExitOnly(t *testing.T) {
+	t.Setenv("AIM_MOCK_KEYCHAIN", "1")
+	const preExisting = "go-keyring-base64:eyJ0b2tlbiI6eyJhY2Nlc3NfdG9rZW4iOiJvdGhlcl9wcm9maWxlX3Rva2VuIn0sInVuaWZpZWQiOnRydWUsImlkX3Rva2VuX2VtYWlsIjoib3RoZXJAZXhhbXBsZS5jb20ifQ=="
+	const newlyAuthed = "go-keyring-base64:eyJ0b2tlbiI6eyJhY2Nlc3NfdG9rZW4iOiJuZXdfcHJvZmlsZV90b2tlbiJ9LCJ1bmlmaWVkIjp0cnVlLCJpZF90b2tlbl9lbWFpbCI6ImJvdEBleGFtcGxlLmNvbSJ9"
+
+	var (
+		mu           sync.Mutex
+		payload      = preExisting
+		deleted      []string
+		snapshotDone = make(chan struct{}, 4)
+	)
+	defer profile.SetKeychainPasswordGetterForTest(func(service, account string) (string, error) {
+		if service == "gemini" && account == profile.AgyUnifiedKeychainAccount {
+			mu.Lock()
+			val := payload
+			mu.Unlock()
+			select {
+			case snapshotDone <- struct{}{}:
+			default:
+			}
+			return val, nil
+		}
+		return "", fmt.Errorf("unexpected lookup %s/%s", service, account)
+	})()
+	defer profile.SetKeychainPasswordDeleterForTest(func(service, account string) error {
+		mu.Lock()
+		deleted = append(deleted, service+"/"+account)
+		mu.Unlock()
+		return nil
+	})()
+	deletedLen := func() int {
+		mu.Lock()
+		defer mu.Unlock()
+		return len(deleted)
+	}
+
+	adapter := NewAdapter()
+	profDir := t.TempDir()
+	markerPath := profile.AgyUnifiedSessionPath(profDir)
+	if err := os.MkdirAll(filepath.Dir(markerPath), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(markerPath, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Pre-existing unchanged token must not be stolen on exit.
+	ctx1, cancel1 := context.WithCancel(context.Background())
+	done1 := make(chan struct{})
+	go func() {
+		defer close(done1)
+		adapter.PostLaunch(ctx1, "bot", profDir)
+	}()
+	<-snapshotDone
+	cancel1()
+	<-done1
+	if adapter.HasCredentials(profDir) {
+		t.Fatal("expected pre-existing keychain token not stolen by PostLaunch")
+	}
+	if deletedLen() != 0 {
+		t.Fatalf("expected no keychain deletion for unchanged entry, got %v", deleted)
+	}
+	// Drain any send from ctx1's exit lookup before waiting for ctx2's initial snapshot.
+	select {
+	case <-snapshotDone:
+	default:
+	}
+
+	// Changed token is harvested only on exit (not mid-session).
+	ctx2, cancel2 := context.WithCancel(context.Background())
+	done2 := make(chan struct{})
+	go func() {
+		defer close(done2)
+		adapter.PostLaunch(ctx2, "bot", profDir)
+	}()
+	<-snapshotDone
+	mu.Lock()
+	payload = newlyAuthed
+	mu.Unlock()
+	if deletedLen() != 0 {
+		t.Fatalf("expected PostLaunch not to delete keychain mid-session, got %v", deleted)
+	}
+	cancel2()
+	<-done2
+	if !adapter.HasCredentials(profDir) {
+		t.Fatal("expected PostLaunch to harvest changed unified token on exit")
+	}
+	mu.Lock()
+	gotDeleted := append([]string(nil), deleted...)
+	mu.Unlock()
+	if len(gotDeleted) != 1 || gotDeleted[0] != "gemini/"+profile.AgyUnifiedKeychainAccount {
+		t.Fatalf("expected unified keychain entry deleted once on exit, got %v", gotDeleted)
 	}
 }
