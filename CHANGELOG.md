@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.22.5](https://github.com/adrijshikhar/aim/compare/v0.22.4...v0.22.5) (2027-01-02)
+
+
+### Bug Fixes
+
+* **agy:** isolate and harvest unified Google OAuth Keychain tokens ([#135](https://github.com/adrijshikhar/aim/issues/135)) ([20823fc](https://github.com/adrijshikhar/aim/commit/20823fc0371f48b29a61270ade78a56ffc6224c5))
+* **ci:** update Tinker E2E model default and avoid port 4319 collision ([#137](https://github.com/adrijshikhar/aim/issues/137)) ([c16727d](https://github.com/adrijshikhar/aim/commit/c16727d9b2837cc513055b37f09b704824f1ccd4))
+
 ## [0.22.4](https://github.com/adrijshikhar/aim/compare/v0.22.3...v0.22.4) (2026-12-27)
 
 
