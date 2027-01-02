@@ -24,6 +24,18 @@ import (
 	"github.com/aim-cli/aim/internal/share"
 )
 
+func closedLoopbackAddr(t *testing.T) string {
+	t.Helper()
+	var lc net.ListenConfig
+	ln, err := lc.Listen(t.Context(), "tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr := ln.Addr().String()
+	_ = ln.Close()
+	return addr
+}
+
 func requestLease(t *testing.T, srv *Server, peer string) *httptest.ResponseRecorder {
 	t.Helper()
 	w := httptest.NewRecorder()
@@ -115,7 +127,7 @@ func TestHandleRequestShareLease_StaleAddressFallsBackToTheHostName(t *testing.T
 	_, otherURL := serve("carol")
 
 	srv, store := newTestShareWebServer(t)
-	peer := share.PeerInfo{ID: "bob", HostName: lenderURL, VPNIP: otherURL, PublicKey: lender.PublicKey(), Addresses: []string{"127.0.0.1"}}
+	peer := share.PeerInfo{ID: "bob", HostName: lenderURL, VPNIP: otherURL, PublicKey: lender.PublicKey(), Addresses: []string{closedLoopbackAddr(t)}}
 	if err := store.SavePeer(peer); err != nil {
 		t.Fatal(err)
 	}
@@ -160,7 +172,7 @@ func TestHandleRefreshShareStatus_OnlyTheLenderEndsALease(t *testing.T) {
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			srv, store := newTestShareWebServer(t)
-			peer := share.PeerInfo{ID: "alice", HostName: "alice.invalid", VPNIP: tt.address, PublicKey: lender.PublicKey(), Addresses: []string{"127.0.0.1"}}
+			peer := share.PeerInfo{ID: "alice", HostName: "alice.invalid", VPNIP: tt.address, PublicKey: lender.PublicKey(), Addresses: []string{closedLoopbackAddr(t)}}
 			if err := store.SavePeer(peer); err != nil {
 				t.Fatal(err)
 			}
