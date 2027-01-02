@@ -87,8 +87,8 @@ func (r *Runner) Run(ctx context.Context, launch agents.LaunchEnv, extraArgs []s
 			}()
 			select {
 			case <-done:
-			case <-time.After(500 * time.Millisecond):
-				logger.Debug("[runner] PostLaunch shutdown timed out after 500ms")
+			case <-time.After(3 * time.Second):
+				logger.Debug("[runner] PostLaunch shutdown timed out after 3s")
 			}
 		}()
 		postWg.Add(1)

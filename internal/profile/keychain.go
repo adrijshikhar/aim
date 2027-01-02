@@ -530,6 +530,19 @@ func AgyUnifiedSessionPath(profileDir string) string {
 	return filepath.Join(profileDir, ".gemini", "antigravity-unified-session")
 }
 
+// SnapshotAgyUnifiedMarker reports whether profileDir holds a regular
+// antigravity-unified-session marker file and its modification timestamp.
+func SnapshotAgyUnifiedMarker(profileDir string) (exists bool, modTime time.Time) {
+	if profileDir == "" {
+		return false, time.Time{}
+	}
+	fi, err := os.Lstat(AgyUnifiedSessionPath(profileDir))
+	if err != nil || !fi.Mode().IsRegular() {
+		return false, time.Time{}
+	}
+	return true, fi.ModTime()
+}
+
 func readAgyUnifiedKeychain(ctx context.Context) (raw, hash string, ok bool) {
 	if runtime.GOOS != "darwin" && os.Getenv("AIM_MOCK_KEYCHAIN") == "" {
 		return "", "", false
@@ -607,7 +620,12 @@ func HarvestAgyUnifiedKeychainToken(ctx context.Context, profileDir, prevKeychai
 	if !ok {
 		return false
 	}
-	raw, hash, found := readAgyUnifiedKeychain(ctx)
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	harvestCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	raw, hash, found := readAgyUnifiedKeychain(harvestCtx)
 	if !found || hash == prevKeychainHash {
 		return false
 	}
@@ -618,10 +636,7 @@ func HarvestAgyUnifiedKeychainToken(ctx context.Context, profileDir, prevKeychai
 	if rmErr := os.Remove(markerPath); rmErr != nil && !os.IsNotExist(rmErr) {
 		logger.Debug("[keychain] Failed to remove unified session marker %s: %v", markerPath, rmErr)
 	}
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	if delErr := deleteGenericPassword(ctx, agentGemini, AgyUnifiedKeychainAccount); delErr != nil {
+	if delErr := deleteGenericPassword(harvestCtx, agentGemini, AgyUnifiedKeychainAccount); delErr != nil {
 		logger.Debug("[keychain] Failed to delete unified agy keychain entry: %v", delErr)
 	}
 	logger.Debug("[keychain] Migrated unified agy keychain token into %s", destTokenPath)

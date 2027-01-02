@@ -630,13 +630,23 @@ func (a *Adapter) PostLaunch(ctx context.Context, profileName, profileDir string
 		return
 	}
 
-	// Snapshot the shared unified Keychain entry at launch and only harvest on exit
-	// if it actually changed, avoiding cross-profile theft or mid-session breakage.
+	// Snapshot both marker state and the shared unified Keychain entry at launch;
+	// only harvest on exit if both changed during this run, avoiding cross-profile
+	// theft from stale markers and mid-session Keychain deletion.
+	hadUnifiedMarker, prevMarkerModTime := profile.SnapshotAgyUnifiedMarker(profileDir)
 	prevUnifiedHash := profile.SnapshotAgyUnifiedKeychainHash(ctx)
+
+	harvestOnExit := func() bool {
+		curExists, curModTime := profile.SnapshotAgyUnifiedMarker(profileDir)
+		if !curExists || (hadUnifiedMarker && !curModTime.After(prevMarkerModTime)) {
+			return false
+		}
+		return profile.HarvestAgyUnifiedKeychainToken(context.WithoutCancel(ctx), profileDir, prevUnifiedHash)
+	}
 
 	if !profile.ShouldSeedCredentials(profileName) {
 		<-ctx.Done()
-		_ = profile.HarvestAgyUnifiedKeychainToken(context.WithoutCancel(ctx), profileDir, prevUnifiedHash)
+		_ = harvestOnExit()
 		return
 	}
 
@@ -646,8 +656,7 @@ func (a *Adapter) PostLaunch(ctx context.Context, profileName, profileDir string
 	for {
 		select {
 		case <-ctx.Done():
-			exitCtx := context.WithoutCancel(ctx)
-			if !profile.HarvestAgyUnifiedKeychainToken(exitCtx, profileDir, prevUnifiedHash) {
+			if !harvestOnExit() {
 				_ = profile.HarvestKeychainTokenToProfile(a.Name(), profileDir)
 			}
 			return
