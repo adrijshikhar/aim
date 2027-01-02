@@ -63,7 +63,7 @@ else
   fi
 
   if [ -z "${VERSION:-}" ] || [ "$VERSION" = "latest" ]; then
-    VERSION="v0.22.4" # x-release-please-version
+    VERSION="v0.22.5" # x-release-please-version
   fi
 fi
 
