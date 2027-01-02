@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -29,6 +30,10 @@ type IgnoredKeychainEntry struct {
 	Description string `json:"description"`
 }
 
+// AgyUnifiedKeychainAccount is the macOS Keychain account name used by
+// Antigravity CLI unified Google OAuth sessions (under service "gemini").
+const AgyUnifiedKeychainAccount = "antigravity-unified"
+
 // DefaultIgnoredKeychainEntries lists agent credentials known to store tokens
 // in the macOS Keychain which would otherwise lead to cross-profile token leakage.
 // Note: Host Claude Code credentials ("Claude Code-credentials") are NOT included here
@@ -36,6 +41,12 @@ type IgnoredKeychainEntry struct {
 // Purging unhashed host credentials would delete the user's host login outside AIM.
 var DefaultIgnoredKeychainEntries = []IgnoredKeychainEntry{
 	// Antigravity CLI / Gemini CLI
+	{
+		Agent:       agentAgy,
+		Service:     agentGemini,
+		Account:     AgyUnifiedKeychainAccount,
+		Description: "Antigravity unified OAuth token (service: gemini, account: antigravity-unified)",
+	},
 	{
 		Agent:       "agy",
 		Service:     "gemini",
@@ -437,6 +448,11 @@ func GetAgentKeychainToken(agent string) ([]byte, error) {
 		if entry.Agent != agent {
 			continue
 		}
+		// Never auto-seed arbitrary profiles from the shared agy unified Keychain slot;
+		// it is harvested explicitly only when a profile's own session updates it.
+		if entry.Agent == "agy" && entry.Account == AgyUnifiedKeychainAccount {
+			continue
+		}
 		raw, err := getGenericPasswordHook(context.Background(), entry.Service, entry.Account)
 		if err != nil || raw == "" {
 			continue
@@ -505,6 +521,125 @@ func writeProfileCredentials(destTokenPath string, data []byte) bool {
 		logger.Debug("[keychain] Failed to write token atomically to %s: %v", destTokenPath, err)
 		return false
 	}
+	return true
+}
+
+// AgyUnifiedSessionPath returns the marker file created by Antigravity CLI
+// when it stores OAuth credentials under the shared unified macOS Keychain slot.
+func AgyUnifiedSessionPath(profileDir string) string {
+	return filepath.Join(profileDir, ".gemini", "antigravity-unified-session")
+}
+
+// SnapshotAgyUnifiedMarker reports whether profileDir holds a regular
+// antigravity-unified-session marker file and its modification timestamp.
+func SnapshotAgyUnifiedMarker(profileDir string) (exists bool, modTime time.Time) {
+	if profileDir == "" {
+		return false, time.Time{}
+	}
+	fi, err := os.Lstat(AgyUnifiedSessionPath(profileDir))
+	if err != nil || !fi.Mode().IsRegular() {
+		return false, time.Time{}
+	}
+	return true, fi.ModTime()
+}
+
+func readAgyUnifiedKeychain(ctx context.Context) (raw, hash string, ok bool) {
+	if runtime.GOOS != "darwin" && os.Getenv("AIM_MOCK_KEYCHAIN") == "" {
+		return "", "", false
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	raw, err := getGenericPasswordHook(ctx, agentGemini, AgyUnifiedKeychainAccount)
+	if err != nil {
+		return "", "", false
+	}
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return "", "", false
+	}
+	sum := sha256.Sum256([]byte(raw))
+	return raw, hex.EncodeToString(sum[:]), true
+}
+
+// SnapshotAgyUnifiedKeychainHash returns a SHA-256 hex fingerprint of the current
+// shared Antigravity unified Keychain entry, or "" when absent/unsupported.
+func SnapshotAgyUnifiedKeychainHash(ctx context.Context) string {
+	_, hash, ok := readAgyUnifiedKeychain(ctx)
+	if !ok {
+		return ""
+	}
+	return hash
+}
+
+func hasAgyOAuthCredentials(data []byte) bool {
+	if len(data) == 0 {
+		return false
+	}
+	var tok struct {
+		Token struct {
+			AccessToken  string `json:"access_token"`
+			RefreshToken string `json:"refresh_token"`
+		} `json:"token"`
+		AccessToken  string `json:"access_token"`
+		RefreshToken string `json:"refresh_token"`
+	}
+	if err := json.Unmarshal(data, &tok); err != nil {
+		return false
+	}
+	return strings.TrimSpace(tok.Token.AccessToken) != "" ||
+		strings.TrimSpace(tok.Token.RefreshToken) != "" ||
+		strings.TrimSpace(tok.AccessToken) != "" ||
+		strings.TrimSpace(tok.RefreshToken) != ""
+}
+
+func canHarvestAgyUnifiedMarker(profileDir string) (markerPath, destTokenPath string, ok bool) {
+	if profileDir == "" {
+		return "", "", false
+	}
+	markerPath = AgyUnifiedSessionPath(profileDir)
+	fi, err := os.Lstat(markerPath)
+	if err != nil || !fi.Mode().IsRegular() {
+		return "", "", false
+	}
+	destTokenPath = filepath.Join(profileDir, ".gemini", "antigravity-cli", "antigravity-oauth-token")
+	if existing, statErr := os.Stat(destTokenPath); statErr == nil && existing.Size() > 0 {
+		return "", "", false
+	}
+	return markerPath, destTokenPath, true
+}
+
+// HarvestAgyUnifiedKeychainToken migrates an Antigravity CLI unified Google OAuth
+// token from the shared macOS Keychain slot (service "gemini", account "antigravity-unified")
+// into profileDir/.gemini/antigravity-cli/antigravity-oauth-token when the profile
+// holds the antigravity-unified-session marker and the Keychain payload has changed
+// relative to prevKeychainHash. On success, it removes the marker and deletes the
+// shared Keychain entry so subsequent launches stay file-isolated.
+func HarvestAgyUnifiedKeychainToken(ctx context.Context, profileDir, prevKeychainHash string) bool {
+	markerPath, destTokenPath, ok := canHarvestAgyUnifiedMarker(profileDir)
+	if !ok {
+		return false
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	harvestCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	raw, hash, found := readAgyUnifiedKeychain(harvestCtx)
+	if !found || hash == prevKeychainHash {
+		return false
+	}
+	tokData := DecodeKeychainPassword(raw)
+	if !hasAgyOAuthCredentials(tokData) || !writeProfileCredentials(destTokenPath, tokData) {
+		return false
+	}
+	if rmErr := os.Remove(markerPath); rmErr != nil && !os.IsNotExist(rmErr) {
+		logger.Debug("[keychain] Failed to remove unified session marker %s: %v", markerPath, rmErr)
+	}
+	if delErr := deleteGenericPassword(harvestCtx, agentGemini, AgyUnifiedKeychainAccount); delErr != nil {
+		logger.Debug("[keychain] Failed to delete unified agy keychain entry: %v", delErr)
+	}
+	logger.Debug("[keychain] Migrated unified agy keychain token into %s", destTokenPath)
 	return true
 }
 
